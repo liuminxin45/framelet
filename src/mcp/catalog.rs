@@ -178,3 +178,18 @@ fn build() -> Value {
     }
     json!({"schema_version":"4.0","name":"framelet","version":env!("CARGO_PKG_VERSION"),"tools":tools})
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn catalog_matches_4_0_25_tool_contract() {
+        let cat = catalog();
+        assert_eq!(cat["schema_version"], "4.0");
+        let tools = cat["tools"].as_array().unwrap();
+        assert_eq!(tools.len(), 25);
+        let names: std::collections::BTreeSet<_> =
+            tools.iter().filter_map(|t| t["name"].as_str()).collect();
+        assert_eq!(names.len(), 25);
+    }
+}

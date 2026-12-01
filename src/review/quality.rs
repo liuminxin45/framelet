@@ -120,20 +120,32 @@ pub fn report(
             span[1] = span[1].min(end);
         }
         explicit.retain(|s| s[1] > s[0]);
+        explicit.sort_by_key(|s| s[0]);
         // Limit rate/gap checks to retained action/marker windows, not the static whole recording.
         let windows = if explicit.is_empty() {
             ranges
         } else {
             &explicit
         };
+        let overlaps = |start_us: u64, end_us: u64| {
+            let idx = windows.partition_point(|w| w[1].saturating_mul(1000) <= start_us);
+            windows
+                .get(idx)
+                .is_some_and(|w| w[0].saturating_mul(1000) < end_us)
+        };
+        let same_window = |a: &crate::timeline::model::Sample, b: &crate::timeline::model::Sample| {
+            let idx = windows.partition_point(|w| w[1].saturating_mul(1000) <= a.media_start_us);
+            windows.get(idx).is_some_and(|w| {
+                a.media_start_us < w[1].saturating_mul(1000)
+                    && b.media_end_us > w[0].saturating_mul(1000)
+                    && a.media_end_us >= w[0].saturating_mul(1000)
+                    && b.media_start_us <= w[1].saturating_mul(1000)
+            })
+        };
         let selected: Vec<_> = d
             .samples
             .iter()
-            .filter(|s| {
-                windows
-                    .iter()
-                    .any(|w| s.media_start_us < w[1] * 1000 && s.media_end_us > w[0] * 1000)
-            })
+            .filter(|s| overlaps(s.media_start_us, s.media_end_us))
             .collect();
         let mut gaps = Vec::new();
         for pair in selected.windows(2) {
@@ -141,12 +153,8 @@ pub fn report(
                 continue;
             }
             // Do not measure across separate action windows or across removed edit gaps.
-            if windows.iter().any(|w| {
-                pair[0].media_start_us < w[1] * 1000
-                    && pair[1].media_end_us > w[0] * 1000
-                    && pair[0].media_end_us >= w[0] * 1000
-                    && pair[1].media_start_us <= w[1] * 1000
-            }) && pair[0].hold_end_us.abs_diff(pair[1].coverage_start_us) <= 1000
+            if same_window(pair[0], pair[1])
+                && pair[0].hold_end_us.abs_diff(pair[1].coverage_start_us) <= 1000
             {
                 gaps.push(pair[1].capture_us.saturating_sub(pair[0].capture_us));
             }
@@ -225,5 +233,13 @@ mod tests {
         assert_eq!(q["visual_review_required"], true);
         assert!(q["suggested_trim_ms"].is_null());
         assert_ne!(q["presentation_status"], "approved");
+    }
+    #[test]
+    fn suggested_trim_covers_all_ranges_past_32() {
+        let mut h = Holds::default();
+        h.observe(0, 100_000, 0, 100_000);
+        let ranges: Vec<[u64; 2]> = (0..50).map(|i| [i * 1000 + 500, i * 1000 + 800]).collect();
+        let q = report(None, &h, 0, 100_000, &ranges);
+        assert_eq!(q["suggested_trim_ms"], json!([250, 50550]));
     }
 }

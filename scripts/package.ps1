@@ -49,4 +49,7 @@ try {
     [pscustomobject]@{archive=$archive;exe_bytes=(Get-Item -LiteralPath $binary).Length;zip_bytes=(Get-Item -LiteralPath $archive).Length;sha256=(Get-FileHash -LiteralPath $archive -Algorithm SHA256).Hash.ToLower()} | ConvertTo-Json -Compress
     python scripts/build_distribution.py $packageStage $Destination
     if ($LASTEXITCODE -ne 0) { throw 'Client distribution packaging failed' }
-} finally { Pop-Location }
+} finally {
+    if ($packageStage -and (Test-Path -LiteralPath $packageStage)) { Remove-Item -LiteralPath $packageStage -Recurse -Force -ErrorAction SilentlyContinue }
+    Pop-Location
+}

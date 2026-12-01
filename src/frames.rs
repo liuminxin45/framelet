@@ -5,6 +5,7 @@ use std::{
     collections::BTreeMap,
     fs::File,
     path::{Path, PathBuf},
+    sync::Arc,
 };
 
 #[derive(Debug, Clone, Copy, Deserialize, Serialize, ValueEnum)]
@@ -138,6 +139,8 @@ pub(crate) fn scan(
         .map(|p| [p[0], p[1], p[2], 255])
         .unwrap_or([0; 4]);
     let mut canvas = vec![0u8; w as usize * h as usize * 4];
+    let mut rgb = Vec::new();
+    let mut saved = Vec::new();
     let mut at = 0;
     let mut index = 0;
     while let Some(f) = reader.read_next_frame()? {
@@ -164,11 +167,23 @@ pub(crate) fn scan(
             f.buffer.len() == usize::from(f.width) * usize::from(f.height) * 4,
             "invalid GIF frame pixel buffer"
         );
-        let saved = (f.dispose == gif::DisposalMethod::Previous).then(|| canvas.clone());
-        for y in 0..usize::from(f.height) {
-            for x in 0..usize::from(f.width) {
-                let s = (y * usize::from(f.width) + x) * 4;
-                let d = ((y + usize::from(f.top)) * w as usize + x + usize::from(f.left)) * 4;
+        let fl = usize::from(f.left);
+        let ft = usize::from(f.top);
+        let fw = usize::from(f.width);
+        let fh = usize::from(f.height);
+        let save_previous = f.dispose == gif::DisposalMethod::Previous;
+        if save_previous {
+            saved.clear();
+            saved.reserve(fw * fh * 4);
+            for y in ft..ft + fh {
+                let row = (y * w as usize + fl) * 4;
+                saved.extend_from_slice(&canvas[row..row + fw * 4]);
+            }
+        }
+        for y in 0..fh {
+            for x in 0..fw {
+                let s = (y * fw + x) * 4;
+                let d = ((y + ft) * w as usize + x + fl) * 4;
                 if f.buffer[s + 3] != 0 {
                     canvas[d..d + 4].copy_from_slice(&f.buffer[s..s + 4]);
                 }
@@ -177,34 +192,39 @@ pub(crate) fn scan(
         let delay = u64::from(f.delay.max(1)) * 10;
         stats.decoded_frames += 1;
         stats.composited_pixels += u64::from(w) * u64::from(h);
-        let rgb = if select(index, at, delay, w, h) {
+        let keep_reading = if select(index, at, delay, w, h) {
             stats.converted_frames += 1;
-            canvas
-                .as_chunks::<4>()
+            rgb.resize(w as usize * h as usize * 3, 0);
+            for (dst, p) in rgb
+                .as_chunks_mut::<3>()
                 .0
-                .iter()
-                .flat_map(|p| {
-                    if p[3] == 0 {
-                        [0; 3]
-                    } else {
-                        [p[0], p[1], p[2]]
-                    }
-                })
-                .collect::<Vec<_>>()
+                .iter_mut()
+                .zip(canvas.as_chunks::<4>().0)
+            {
+                if p[3] == 0 {
+                    *dst = [0, 0, 0];
+                } else {
+                    *dst = [p[0], p[1], p[2]];
+                }
+            }
+            visit(index, at, delay, w, h, &rgb)?
         } else {
-            Vec::new()
+            visit(index, at, delay, w, h, &[])?
         };
-        let keep_reading = visit(index, at, delay, w, h, &rgb)?;
-        if let Some(saved) = saved {
-            canvas = saved;
+        if save_previous {
+            for y in 0..fh {
+                let d = ((ft + y) * w as usize + fl) * 4;
+                let s = y * fw * 4;
+                canvas[d..d + fw * 4].copy_from_slice(&saved[s..s + fw * 4]);
+            }
         } else if f.dispose == gif::DisposalMethod::Background {
             let bg = if f.transparent.is_some() {
                 [0; 4]
             } else {
                 background
             };
-            for y in usize::from(f.top)..usize::from(f.top) + usize::from(f.height) {
-                for x in usize::from(f.left)..usize::from(f.left) + usize::from(f.width) {
+            for y in ft..ft + fh {
+                for x in fl..fl + fw {
                     let i = (y * w as usize + x) * 4;
                     canvas[i..i + 4].copy_from_slice(&bg);
                 }
@@ -373,13 +393,14 @@ pub fn extract(a: &ExtractArgs) -> Result<Report> {
     let mut samples = Vec::new();
     let (mut width, mut height) = (0, 0);
     if matches!(a.mode, Mode::Uniform) {
-        let (info, intervals) = crate::encode::inventory(&input)?;
+        let inv = crate::encode::inventory(&input)?;
+        let (info, intervals) = (&inv.0, &inv.1);
         width = info["width"].as_u64().context("inventory width")? as u32;
         height = info["height"].as_u64().context("inventory height")? as u32;
         samples = intervals
-            .into_iter()
+            .iter()
             .enumerate()
-            .map(|(index, (at, end))| Sample {
+            .map(|(index, &(at, end))| Sample {
                 index,
                 at,
                 delay: end - at,
@@ -534,13 +555,12 @@ pub fn at(
     crate::review::probe::single(input, seconds, output, options)
 }
 
-pub(crate) fn read_png(path: &Path) -> Result<(u32, u32, Vec<u8>)> {
-    let image = crate::review_cache::get(path, &[path.to_path_buf()], || {
+pub(crate) fn read_png(path: &Path) -> Result<Arc<(u32, u32, Vec<u8>)>> {
+    crate::review_cache::get(path, &[path.to_path_buf()], || {
         let image = read_png_uncached(path)?;
         let size = image.2.capacity() + 128;
         Ok((image, size))
-    })?;
-    Ok((*image).clone())
+    })
 }
 fn read_png_uncached(path: &Path) -> Result<(u32, u32, Vec<u8>)> {
     let _lease = crate::file_guard::Lease::input(path)?;
@@ -573,7 +593,8 @@ fn read_png_uncached(path: &Path) -> Result<(u32, u32, Vec<u8>)> {
 }
 
 pub fn preview_png(path: &Path, max_side: u32) -> Result<(serde_json::Value, Vec<u8>)> {
-    let (w, h, rgb) = read_png(path)?;
+    let image = read_png(path)?;
+    let (w, h, ref rgb) = *image;
     let mut side = max_side;
     loop {
         let scale = (f64::from(side) / f64::from(w.max(h))).min(1.0);
@@ -581,7 +602,7 @@ pub fn preview_png(path: &Path, max_side: u32) -> Result<(serde_json::Value, Vec
             (f64::from(w) * scale).round().max(1.0) as u32,
             (f64::from(h) * scale).round().max(1.0) as u32,
         );
-        let thumb = resize(&rgb, w, h, tw, th);
+        let thumb = resize(rgb, w, h, tw, th);
         let data = png_bytes(&thumb, tw, th)?;
         if data.len() <= 1024 * 1024 {
             return Ok((

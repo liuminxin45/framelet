@@ -155,3 +155,36 @@ fn dwell_excludes_movement_and_pause_gaps() {
             .all(|x| x["to_us"].as_u64().unwrap() - x["from_us"].as_u64().unwrap() <= 1_000_000)
     );
 }
+#[test]
+fn scaled_crop_preserves_physical_desktop_coordinates() {
+    let mut d = fixture();
+    // Source region is 200x100 at (-100, 20), scaled to GIF 100x50 (2x).
+    // Point [50, 50] is desktop (-50, 70), GIF (25, 25).
+    // Crop GIF (10, 10, 40, 30) -> physical (20, 20, 80, 60).
+    let crop = Region {
+        x: 10,
+        y: 10,
+        width: 40,
+        height: 30,
+    };
+    transform_coordinates(&mut d, Some(crop), &[]).unwrap();
+    assert_eq!(
+        d.region,
+        Region {
+            x: -80,
+            y: 40,
+            width: 80,
+            height: 60
+        }
+    );
+    assert_eq!((d.width, d.height), (40, 30));
+    assert_eq!(d.samples[0].cursor, Some([30, 30]));
+    assert_eq!(d.events[0].point, Some([30, 30]));
+    assert_eq!(
+        [
+            d.region.x + d.events[0].point.unwrap()[0],
+            d.region.y + d.events[0].point.unwrap()[1]
+        ],
+        [-50, 70]
+    );
+}

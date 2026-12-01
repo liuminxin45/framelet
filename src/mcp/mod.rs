@@ -18,7 +18,11 @@ enum Input {
     Failed(String),
     Eof,
 }
-fn input_reader(tx: mpsc::SyncSender<Input>) {
+pub(super) enum MainEvent {
+    Input(Input),
+    Analysis(analysis::Event),
+}
+fn input_reader(tx: mpsc::SyncSender<MainEvent>) {
     let stdin = io::stdin();
     let mut input = stdin.lock();
     let result = (|| -> Result<()> {
@@ -29,7 +33,7 @@ fn input_reader(tx: mpsc::SyncSender<Input>) {
                 .take(1024 * 1024 + 1)
                 .read_until(b'\n', &mut buf)?;
             if n == 0 {
-                let _ = tx.send(Input::Eof);
+                let _ = tx.send(MainEvent::Input(Input::Eof));
                 return Ok(());
             }
             if n > 1024 * 1024 {
@@ -47,16 +51,16 @@ fn input_reader(tx: mpsc::SyncSender<Input>) {
                         }
                     }
                 }
-                if tx.send(Input::Oversized).is_err() {
+                if tx.send(MainEvent::Input(Input::Oversized)).is_err() {
                     return Ok(());
                 }
-            } else if tx.send(Input::Request(buf)).is_err() {
+            } else if tx.send(MainEvent::Input(Input::Request(buf))).is_err() {
                 return Ok(());
             }
         }
     })();
     if let Err(e) = result {
-        let _ = tx.send(Input::Failed(e.to_string()));
+        let _ = tx.send(MainEvent::Input(Input::Failed(e.to_string())));
     }
 }
 fn error(code: i32, message: &str) -> Value {
@@ -69,15 +73,21 @@ fn request(
     analysis: &mut analysis::Service,
     waits: &mut wait::Waits,
 ) -> Option<Value> {
+    let valid_id = request
+        .get("id")
+        .filter(|v| v.is_string() || v.is_i64() || v.is_u64())
+        .cloned();
     let valid = request.is_object()
         && request["jsonrpc"] == "2.0"
         && request["method"].is_string()
-        && request
-            .get("id")
-            .is_none_or(|v| v.is_string() || v.is_i64() || v.is_u64())
+        && request.get("id").is_none_or(|_| valid_id.is_some())
         && request.get("params").is_none_or(Value::is_object);
     if !valid {
-        return Some(error(-32600, "Invalid Request"));
+        let mut v = error(-32600, "Invalid Request");
+        if let Some(id) = valid_id {
+            v["id"] = id;
+        }
+        return Some(v);
     }
     let method = request["method"].as_str().unwrap_or("");
     if request.get("id").is_none() {
@@ -140,7 +150,7 @@ fn request(
         "resources/read" => {
             match resources::read(request["params"]["uri"].as_str().unwrap_or("")) {
                 Some(value) => json!({"result":value}),
-                None => json!({"error":{"code":-32602,"message":"Unknown Framelet guide URI"}}),
+                None => json!({"error":{"code":-32002,"message":"Unknown Framelet guide URI"}}),
             }
         }
         "tools/list" => json!({"result":{"tools":catalog()["tools"]}}),
@@ -168,62 +178,83 @@ fn request(
 pub fn serve() -> Result<()> {
     let paths = crate::safety::Paths::new()?;
     let mut sessions = crate::sessions::Sessions::default();
-    let mut analysis = analysis::Service::new()?;
+    let (main_tx, main_rx) = mpsc::sync_channel(16);
+    let mut analysis = analysis::Service::new(main_tx.clone())?;
+    // Declare main_rx after analysis so it drops first, unblocking any pending send on drop.
+    let main_rx = main_rx;
     let mut waits = wait::Waits::default();
-    let (tx, rx) = mpsc::sync_channel(8);
     std::thread::Builder::new()
         .name("framelet-mcp-input".into())
-        .spawn(move || input_reader(tx))?;
+        .spawn(move || input_reader(main_tx))?;
     let mut output = io::stdout().lock();
     let mut eof = false;
     loop {
-        for (id, result) in waits.poll(&mut sessions) {
-            writeln!(
-                output,
-                "{}",
-                json!({"jsonrpc":"2.0","id":id,"result":result})
-            )?;
-            output.flush()?;
-        }
-        while let Ok(event) = analysis.rx.try_recv() {
-            let value = match event {
-                analysis::Event::Reply(id, result) => {
-                    analysis.pending.remove(&id.to_string());
+        if !waits.is_empty() {
+            for (id, result) in waits.poll(&mut sessions) {
+                writeln!(
+                    output,
+                    "{}",
                     json!({"jsonrpc":"2.0","id":id,"result":result})
-                }
-                analysis::Event::Progress(token, elapsed) => {
-                    json!({"jsonrpc":"2.0","method":"notifications/progress","params":{"progressToken":token,"progress":elapsed,"message":"analysis elapsed seconds"}})
-                }
-            };
-            writeln!(output, "{value}")?;
-            output.flush()?;
+                )?;
+                output.flush()?;
+            }
         }
         if eof && analysis.pending.is_empty() && waits.is_empty() {
             return Ok(());
         }
-        if eof {
-            std::thread::sleep(Duration::from_millis(2));
-            continue;
-        }
-        let response = match rx.recv_timeout(Duration::from_millis(2)) {
-            Ok(Input::Request(buf)) => match serde_json::from_slice(&buf) {
-                Ok(v) => request(v, &paths, &mut sessions, &mut analysis, &mut waits),
-                Err(_) => Some(error(-32700, "Parse error")),
-            },
-            Ok(Input::Oversized) => Some(error(-32600, "Request exceeds 1 MiB")),
-            Ok(Input::Failed(e)) => return Err(anyhow::anyhow!(e)),
-            Ok(Input::Eof) | Err(mpsc::RecvTimeoutError::Disconnected) => {
-                eof = true;
-                waits.cancel_all();
-                analysis.cancel_all();
-                drop(std::mem::take(&mut sessions));
-                None
+        let event = if waits.is_empty() && !eof {
+            match main_rx.recv() {
+                Ok(ev) => Some(ev),
+                Err(_) => Some(MainEvent::Input(Input::Eof)),
             }
-            Err(mpsc::RecvTimeoutError::Timeout) => None,
+        } else {
+            match main_rx.recv_timeout(Duration::from_millis(20)) {
+                Ok(ev) => Some(ev),
+                Err(mpsc::RecvTimeoutError::Timeout) => None,
+                Err(mpsc::RecvTimeoutError::Disconnected) => Some(MainEvent::Input(Input::Eof)),
+            }
         };
-        if let Some(value) = response {
-            writeln!(output, "{value}")?;
-            output.flush()?;
+        if let Some(event) = event {
+            match event {
+                MainEvent::Input(Input::Request(buf)) => {
+                    let response = match serde_json::from_slice(&buf) {
+                        Ok(v) => request(v, &paths, &mut sessions, &mut analysis, &mut waits),
+                        Err(_) => Some(error(-32700, "Parse error")),
+                    };
+                    if let Some(value) = response {
+                        writeln!(output, "{value}")?;
+                        output.flush()?;
+                    }
+                }
+                MainEvent::Input(Input::Oversized) => {
+                    writeln!(output, "{}", error(-32600, "Request exceeds 1 MiB"))?;
+                    output.flush()?;
+                }
+                MainEvent::Input(Input::Failed(e)) => return Err(anyhow::anyhow!(e)),
+                MainEvent::Input(Input::Eof) => {
+                    eof = true;
+                    waits.cancel_all();
+                    analysis.cancel_all();
+                    drop(std::mem::take(&mut sessions));
+                }
+                MainEvent::Analysis(analysis::Event::Reply(id, result)) => {
+                    analysis.pending.remove(&id.to_string());
+                    writeln!(
+                        output,
+                        "{}",
+                        json!({"jsonrpc":"2.0","id":id,"result":result})
+                    )?;
+                    output.flush()?;
+                }
+                MainEvent::Analysis(analysis::Event::Progress(token, elapsed)) => {
+                    writeln!(
+                        output,
+                        "{}",
+                        json!({"jsonrpc":"2.0","method":"notifications/progress","params":{"progressToken":token,"progress":elapsed,"message":"analysis elapsed seconds"}})
+                    )?;
+                    output.flush()?;
+                }
+            }
         }
     }
 }

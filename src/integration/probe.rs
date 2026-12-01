@@ -12,9 +12,13 @@ pub fn run(entry: &Value) -> Result<Value> {
     let exe = entry["command"]
         .as_str()
         .context("integration command missing")?;
+    let configured = std::path::Path::new(exe).canonicalize()?;
+    let current = std::env::current_exe()?.canonicalize()?;
     ensure!(
-        std::path::Path::new(exe).canonicalize()? == std::env::current_exe()?.canonicalize()?,
-        "check must run using the configured Framelet executable; other commands are never executed"
+        configured == current,
+        "check must run using the configured Framelet executable ({}) instead of {}; other commands are never executed",
+        configured.display(),
+        current.display()
     );
     let job = crate::worker::Job::new()?;
     let mut command = Command::new(exe);

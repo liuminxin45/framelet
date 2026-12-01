@@ -36,7 +36,7 @@ Custom profiles use explicit `--config <file>` and, where supported, `--skill-di
 
 Uninstall removes the managed integration/skill files, or restores an explicitly adopted entry. It preserves captures, unrelated config, user-added files, portable binaries and running clients. A user-modified managed entry/skill is preserved and reported as a conflict instead of silently removed.
 
-配置和 Skill 的改动先写入持久化事务日志。中途失败后重跑 install/uninstall，先完成可验证的 before/after 状态；未知改动被拒绝。配置备份与收据保存在配置目录下 `.framelet-integrations`，可能包含被接管条目的私有环境设置，不要公开上传它们。备份有数量上限，达到上限时明确拒绝继续写入。安装器协调自己的并发调用并在发布前检查外部改动；它不是阻止其他本地程序竞态编辑的 OS 沙箱。
+配置和 Skill 的改动先写入持久化事务日志。中途失败后重跑 install/uninstall，先完成可验证的 before/after 状态；未知改动被拒绝。事务状态与收据保存在配置目录下 `.framelet-integrations`，配置备份保存在 `%LOCALAPPDATA%\Framelet\Integrations\Backups`，两者都可能包含私有环境设置，不要公开上传。同一客户端的备份按最新顺序轮换保留最近 16 份。安装器协调自己的并发调用并在发布前检查外部改动；它不是阻止其他本地程序竞态编辑的 OS 沙箱。
 
 ## Distribution choices / 分发渠道
 

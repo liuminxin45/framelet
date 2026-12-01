@@ -56,7 +56,7 @@ pub fn run(a: &Args) -> Result<Value> {
     let _input_lease = crate::file_guard::Lease::input(&a.input)?;
     let mut visual = super::visual::Visual::default();
     let mut ranges = Vec::<[u64; 2]>::new();
-    let mut peaks = Vec::<Value>::new();
+    let mut peaks = Vec::<(f64, usize, Value)>::new();
     let mut total = 0;
     let mut changes = 0u64;
     let mut holds = super::quality::Holds::default();
@@ -113,8 +113,21 @@ pub fn run(a: &Args) -> Result<Value> {
                         (at + delay.min(100) + pad).min(end),
                     ],
                 );
-                if peaks.len() < a.count * 2 {
-                    peaks.push(json!({"frame_index":index,"timestamp_ms":at,"duration_ms":delay,"spatial_change":score,"difference":visual.details}));
+                let entry = (
+                    score,
+                    index,
+                    json!({"frame_index":index,"timestamp_ms":at,"duration_ms":delay,"spatial_change":score,"difference":visual.details}),
+                );
+                let cap = a.count * 2;
+                if peaks.len() < cap {
+                    peaks.push(entry);
+                } else if let Some((pos, _)) = peaks
+                    .iter()
+                    .enumerate()
+                    .min_by(|(_, x), (_, y)| x.0.total_cmp(&y.0).then(y.1.cmp(&x.1)))
+                    .filter(|(_, weakest)| score > weakest.0)
+                {
+                    peaks[pos] = entry;
                 }
             }
             Ok(at + delay < end)
@@ -124,8 +137,9 @@ pub fn run(a: &Args) -> Result<Value> {
     let effective_end = total.min(end);
     let mut input_actions = 0usize;
     let mut trace_warnings = Vec::new();
-    let timeline = crate::timeline::load(&a.input)?;
-    if let Some(data) = &timeline {
+    let timeline = crate::timeline::load_cached(&a.input)?;
+    let timeline_data = timeline.as_ref().map(|s| &s.data);
+    if let Some(data) = timeline_data {
         trace_warnings = data.warnings.clone();
         if data.dropped_events > 0 {
             trace_warnings.push(format!("{} input events dropped", data.dropped_events));
@@ -164,13 +178,15 @@ pub fn run(a: &Args) -> Result<Value> {
     }
     let matched_ranges = ranges.len();
     let quality = super::quality::report(
-        timeline.as_ref(),
+        timeline_data,
         &holds,
         begin,
         effective_end,
-        &ranges[..ranges.len().min(32)],
+        &ranges,
     );
     ranges.truncate(32);
+    peaks.sort_by_key(|p| p.1);
+    let peaks: Vec<Value> = peaks.into_iter().map(|p| p.2).collect();
     let mut result = json!({"input":a.input.canonicalize()?,"analyzed_start_ms":begin,"analyzed_end_ms":effective_end,"ranges":ranges,"range_count":matched_ranges,"truncated":matched_ranges>32,"changed_frames":changes,"input_actions":input_actions,"candidates":peaks,"candidates_truncated":changes>a.count as u64*2,"semantic_analysis":false,"algorithm":"16px spatial change + input actions + padded merged intervals","warnings":trace_warnings,"work":work,"next":"Review candidate boundaries, then edit the chosen interval; input time is not visual response time."});
     if let Some(output) = &a.output {
         let mut preview = preview.context("analysis preview missing")?;

@@ -6,13 +6,18 @@ use std::{
 pub struct HashWriter {
     pub file: File,
     digest: crate::identity::Sha256,
+    written: u64,
 }
 impl HashWriter {
     pub fn new(file: File) -> anyhow::Result<Self> {
         Ok(Self {
             file,
             digest: crate::identity::Sha256::new()?,
+            written: 0,
         })
+    }
+    pub fn written(&self) -> u64 {
+        self.written
     }
     pub fn snapshot(&self) -> anyhow::Result<String> {
         self.digest.snapshot()
@@ -21,6 +26,7 @@ impl HashWriter {
 impl Write for HashWriter {
     fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
         let n = self.file.write(bytes)?;
+        self.written += n as u64;
         self.digest.update(&bytes[..n]).map_err(io::Error::other)?;
         Ok(n)
     }

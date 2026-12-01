@@ -9,13 +9,16 @@ use std::{
         atomic::{AtomicU64, Ordering},
         mpsc::{self, Receiver, Sender},
     },
-    time::{Duration, SystemTime, UNIX_EPOCH},
+    time::Duration,
 };
 use windows_sys::Win32::{
     Foundation::*,
     Graphics::Gdi::*,
-    System::{Console::*, LibraryLoader::*},
-    UI::{Controls::Dialogs::*, Controls::*, Input::KeyboardAndMouse::*, WindowsAndMessaging::*},
+    System::{Console::*, LibraryLoader::*, SystemInformation::*},
+    UI::{
+        Controls::Dialogs::*, Controls::*, HiDpi::*, Input::KeyboardAndMouse::*,
+        WindowsAndMessaging::*,
+    },
 };
 const RECORD: u16 = 101;
 const PAUSE: u16 = 102;
@@ -45,15 +48,46 @@ struct App {
     last: Option<PathBuf>,
     status: String,
     font: HFONT,
+    dpi: u32,
     controls: Vec<HWND>,
     folder: PathBuf,
 }
-struct FontGuard(HFONT);
-impl Drop for FontGuard {
+impl Drop for App {
     fn drop(&mut self) {
-        unsafe {
-            DeleteObject(self.0);
+        if !self.font.is_null() {
+            unsafe {
+                DeleteObject(self.font);
+            }
         }
+    }
+}
+fn scale(px: i32, dpi: u32) -> i32 {
+    ((px as i64 * dpi as i64 + 48) / 96).max(1) as i32
+}
+unsafe fn window_dpi(hwnd: HWND) -> u32 {
+    let dpi = unsafe { GetDpiForWindow(hwnd) };
+    if dpi == 0 { 96 } else { dpi }
+}
+unsafe fn create_font(dpi: u32) -> Result<HFONT> {
+    unsafe {
+        let font = CreateFontW(
+            -scale(14, dpi),
+            0,
+            0,
+            0,
+            400,
+            0,
+            0,
+            0,
+            DEFAULT_CHARSET as u32,
+            0,
+            0,
+            CLEARTYPE_QUALITY as u32,
+            0,
+            wide("Segoe UI").as_ptr(),
+        );
+        ensure!(!font.is_null(), "CreateFont failed");
+        Ok(font)
     }
 }
 pub fn run() -> Result<()> {
@@ -75,29 +109,13 @@ pub fn run() -> Result<()> {
             .join("Framelet")
             .join("Captures");
         std::fs::create_dir_all(&folder)?;
-        let font = CreateFontW(
-            -14,
-            0,
-            0,
-            0,
-            400,
-            0,
-            0,
-            0,
-            DEFAULT_CHARSET as u32,
-            0,
-            0,
-            CLEARTYPE_QUALITY as u32,
-            0,
-            wide("Segoe UI").as_ptr(),
-        );
-        ensure!(!font.is_null(), "CreateFont failed");
-        let _font_guard = FontGuard(font);
+        let font = create_font(96)?;
         let mut app = Box::new(App {
             session: None,
             last: None,
             status: "Ready. Move or resize the frame over your screen.".into(),
             font,
+            dpi: 96,
             controls: Vec::new(),
             folder,
         });
@@ -180,9 +198,12 @@ unsafe fn text(hwnd: HWND, id: u16, s: &str) {
 }
 unsafe fn layout(hwnd: HWND) {
     unsafe {
+        let dpi = app(hwnd).dpi;
+        let foot = scale(FOOT, dpi);
+        let border = scale(5, dpi);
         let mut r: RECT = std::mem::zeroed();
         GetClientRect(hwnd, &mut r);
-        let y = r.bottom - FOOT;
+        let y = r.bottom - foot;
         let positions = [
             (RECORD, 12, 94),
             (PAUSE, 114, 80),
@@ -191,10 +212,31 @@ unsafe fn layout(hwnd: HWND) {
             (FOLDER, 392, 108),
         ];
         for (id, x, w) in positions {
-            MoveWindow(GetDlgItem(hwnd, id as i32), x, y + 12, w, 30, 1);
+            MoveWindow(
+                GetDlgItem(hwnd, id as i32),
+                scale(x, dpi),
+                y + scale(12, dpi),
+                scale(w, dpi),
+                scale(30, dpi),
+                1,
+            );
         }
-        MoveWindow(GetDlgItem(hwnd, FPS as i32), 12, y + 54, 80, 180, 1);
-        MoveWindow(GetDlgItem(hwnd, CURSOR as i32), 108, y + 54, 120, 26, 1);
+        MoveWindow(
+            GetDlgItem(hwnd, FPS as i32),
+            scale(12, dpi),
+            y + scale(54, dpi),
+            scale(80, dpi),
+            scale(180, dpi),
+            1,
+        );
+        MoveWindow(
+            GetDlgItem(hwnd, CURSOR as i32),
+            scale(108, dpi),
+            y + scale(54, dpi),
+            scale(120, dpi),
+            scale(26, dpi),
+            1,
+        );
         // Remove the viewport from the window region: real click-through, no color key.
         let mut outer: RECT = std::mem::zeroed();
         GetWindowRect(hwnd, &mut outer);
@@ -203,7 +245,12 @@ unsafe fn layout(hwnd: HWND) {
         let dx = origin.x - outer.left;
         let dy = origin.y - outer.top;
         let full = CreateRectRgn(0, 0, outer.right - outer.left, outer.bottom - outer.top);
-        let hole = CreateRectRgn(dx + 5, dy + 5, dx + r.right - 5, dy + y - 5);
+        let hole = CreateRectRgn(
+            dx + border,
+            dy + border,
+            dx + r.right - border,
+            dy + y - border,
+        );
         CombineRgn(full, full, hole, RGN_DIFF);
         DeleteObject(hole);
         if SetWindowRgn(hwnd, full, 1) == 0 {
@@ -214,15 +261,21 @@ unsafe fn layout(hwnd: HWND) {
 }
 unsafe fn region(hwnd: HWND) -> Region {
     unsafe {
+        let dpi = app(hwnd).dpi;
+        let foot = scale(FOOT, dpi);
+        let border = scale(5, dpi);
         let mut r: RECT = std::mem::zeroed();
         GetClientRect(hwnd, &mut r);
-        let mut p = POINT { x: 5, y: 5 };
+        let mut p = POINT {
+            x: border,
+            y: border,
+        };
         ClientToScreen(hwnd, &mut p);
         Region {
             x: p.x,
             y: p.y,
-            width: (r.right - 10).max(1) as u32,
-            height: (r.bottom - FOOT - 10).max(1) as u32,
+            width: (r.right - border * 2).max(1) as u32,
+            height: (r.bottom - foot - border * 2).max(1) as u32,
         }
     }
 }
@@ -280,11 +333,18 @@ unsafe fn start(hwnd: HWND, paused: bool) {
         };
         let cursor = SendMessageW(GetDlgItem(hwnd, CURSOR as i32), BM_GETCHECK, 0, 0)
             == BST_CHECKED as isize;
-        let stamp = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_nanos();
-        let path = a.folder.join(format!("framelet-{stamp}.gif"));
+        let mut st: SYSTEMTIME = std::mem::zeroed();
+        GetLocalTime(&mut st);
+        let path = a.folder.join(format!(
+            "framelet-{:04}{:02}{:02}-{:02}{:02}{:02}-{:03}.gif",
+            st.wYear,
+            st.wMonth,
+            st.wDay,
+            st.wHour,
+            st.wMinute,
+            st.wSecond,
+            st.wMilliseconds
+        ));
         match start_worker(r, fps, cursor, path, paused) {
             Ok(worker) => a.session = Some(worker),
             Err(e) => {
@@ -351,6 +411,10 @@ unsafe fn command(hwnd: HWND, id: u16) {
                         let end = buffer.iter().position(|v| *v == 0).unwrap_or(buffer.len());
                         let dest = PathBuf::from(String::from_utf16_lossy(&buffer[..end]));
                         let result = (|| -> Result<Vec<String>> {
+                            ensure!(
+                                !dest.exists(),
+                                "destination already exists; choose a new filename"
+                            );
                             crate::timeline::available(&dest)?;
                             let timeline = crate::timeline::load(&path)?;
                             let _pending = if timeline.is_some() {
@@ -446,6 +510,16 @@ unsafe fn proc_impl(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESULT {
         }
         match msg {
             WM_CREATE => {
+                let dpi = window_dpi(hwnd);
+                if dpi != app(hwnd).dpi
+                    && let Ok(scaled) = create_font(dpi)
+                {
+                    let old = std::mem::replace(&mut app(hwnd).font, scaled);
+                    if !old.is_null() {
+                        DeleteObject(old);
+                    }
+                    app(hwnd).dpi = dpi;
+                }
                 child(
                     hwnd,
                     "BUTTON",
@@ -485,16 +559,59 @@ unsafe fn proc_impl(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESULT {
                     );
                     return -1;
                 }
+                if dpi != 96 {
+                    SetWindowPos(
+                        hwnd,
+                        null_mut(),
+                        0,
+                        0,
+                        scale(680, dpi),
+                        scale(480, dpi),
+                        SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE,
+                    );
+                }
                 layout(hwnd);
                 0
             }
-            WM_SIZE | WM_DPICHANGED => {
+            WM_SIZE => {
+                layout(hwnd);
+                0
+            }
+            WM_DPICHANGED => {
+                let dpi = (w & 0xffff) as u32;
+                let dpi = if dpi == 0 { window_dpi(hwnd) } else { dpi };
+                if dpi != app(hwnd).dpi
+                    && let Ok(scaled) = create_font(dpi)
+                {
+                    let old = std::mem::replace(&mut app(hwnd).font, scaled);
+                    for &ctrl in &app(hwnd).controls {
+                        SendMessageW(ctrl, WM_SETFONT, scaled as usize, 1);
+                    }
+                    if !old.is_null() {
+                        DeleteObject(old);
+                    }
+                    app(hwnd).dpi = dpi;
+                }
+                let suggested = &*(l as *const RECT);
+                SetWindowPos(
+                    hwnd,
+                    null_mut(),
+                    suggested.left,
+                    suggested.top,
+                    suggested.right - suggested.left,
+                    suggested.bottom - suggested.top,
+                    SWP_NOZORDER | SWP_NOACTIVATE,
+                );
                 layout(hwnd);
                 0
             }
             WM_GETMINMAXINFO => {
+                let dpi = window_dpi(hwnd);
                 let m = &mut *(l as *mut MINMAXINFO);
-                m.ptMinTrackSize = POINT { x: 560, y: 250 };
+                m.ptMinTrackSize = POINT {
+                    x: scale(560, dpi),
+                    y: scale(250, dpi),
+                };
                 0
             }
             WM_COMMAND => {
@@ -577,6 +694,8 @@ unsafe fn proc_impl(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESULT {
             WM_PAINT => {
                 let mut ps: PAINTSTRUCT = std::mem::zeroed();
                 let dc = BeginPaint(hwnd, &mut ps);
+                let dpi = app(hwnd).dpi;
+                let foot = scale(FOOT, dpi);
                 let mut r: RECT = std::mem::zeroed();
                 GetClientRect(hwnd, &mut r);
                 let brush = CreateSolidBrush(0x00f6f7f9);
@@ -584,7 +703,7 @@ unsafe fn proc_impl(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESULT {
                 DeleteObject(brush);
                 let pen = CreatePen(
                     PS_SOLID,
-                    2,
+                    scale(2, dpi),
                     if app(hwnd).session.is_some() {
                         0x002626dc
                     } else {
@@ -593,7 +712,8 @@ unsafe fn proc_impl(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESULT {
                 );
                 let old = SelectObject(dc, pen);
                 let oldbrush = SelectObject(dc, GetStockObject(NULL_BRUSH));
-                Rectangle(dc, 2, 2, r.right - 2, r.bottom - FOOT - 2);
+                let pad = scale(2, dpi);
+                Rectangle(dc, pad, pad, r.right - pad, r.bottom - foot - pad);
                 SelectObject(dc, oldbrush);
                 SelectObject(dc, old);
                 DeleteObject(pen);
@@ -609,10 +729,10 @@ unsafe fn proc_impl(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESULT {
                 );
                 let label = wide(&label);
                 let mut tr = RECT {
-                    left: 240,
-                    top: r.bottom - FOOT + 54,
-                    right: r.right - 12,
-                    bottom: r.bottom - 10,
+                    left: scale(240, dpi),
+                    top: r.bottom - foot + scale(54, dpi),
+                    right: r.right - scale(12, dpi),
+                    bottom: r.bottom - scale(10, dpi),
                 };
                 DrawTextW(
                     dc,
@@ -636,6 +756,28 @@ unsafe fn proc_impl(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESULT {
                     DestroyWindow(hwnd);
                     0
                 }
+            }
+            WM_QUERYENDSESSION => {
+                if let Some(s) = &mut app(hwnd).session
+                    && !s.stopping
+                {
+                    s.stopping = true;
+                    let _ = s.tx.send(Cmd::Stop);
+                    app(hwnd).status = "Finalizing GIF...".into();
+                }
+                1
+            }
+            WM_ENDSESSION => {
+                if w != 0 {
+                    if let Some(s) = app(hwnd).session.take() {
+                        if !s.stopping {
+                            let _ = s.tx.send(Cmd::Stop);
+                        }
+                        let _ = s.rx.recv_timeout(Duration::from_secs(4));
+                    }
+                    DestroyWindow(hwnd);
+                }
+                0
             }
             WM_DESTROY => {
                 UnregisterHotKey(hwnd, 1);

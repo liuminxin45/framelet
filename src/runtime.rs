@@ -1,6 +1,7 @@
 use anyhow::{Result, anyhow};
 use serde::Serialize;
 use std::{
+    cell::RefCell,
     io::Write,
     panic::{AssertUnwindSafe, catch_unwind},
     path::PathBuf,
@@ -101,29 +102,70 @@ fn write_log(f: &Failure) -> Result<()> {
     }
     Ok(())
 }
+thread_local! {
+    static LAST_PANIC: RefCell<Option<String>> = const { RefCell::new(None) };
+}
+
 #[derive(Debug)]
-struct RecoveredPanic;
+struct RecoveredPanic(Option<String>);
 impl std::fmt::Display for RecoveredPanic {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("unexpected Rust panic; operation stopped")
+        match &self.0 {
+            Some(detail) => write!(f, "unexpected Rust panic ({detail}); operation stopped"),
+            None => f.write_str("unexpected Rust panic; operation stopped"),
+        }
     }
 }
 impl std::error::Error for RecoveredPanic {}
 /// Catch at task boundaries, never resume the failed mutable operation itself.
 pub fn guard<T>(stage: &str, work: impl FnOnce() -> Result<T>) -> Result<T> {
+    let _ = LAST_PANIC.try_with(|slot| {
+        if let Ok(mut slot) = slot.try_borrow_mut() {
+            *slot = None;
+        }
+    });
     match catch_unwind(AssertUnwindSafe(work)) {
         Ok(value) => value,
         Err(payload) => {
             // A hostile panic payload can itself panic on Drop.
             std::mem::forget(payload);
-            let error = anyhow::Error::new(RecoveredPanic);
+            let detail = LAST_PANIC
+                .try_with(|slot| slot.try_borrow_mut().ok().and_then(|mut s| s.take()))
+                .ok()
+                .flatten();
+            let error = anyhow::Error::new(RecoveredPanic(detail));
             report(stage, &error);
             Err(error)
         }
     }
 }
 pub fn install() {
-    std::panic::set_hook(Box::new(|_| {}));
+    std::panic::set_hook(Box::new(|info| {
+        let message = info
+            .payload()
+            .downcast_ref::<&str>()
+            .copied()
+            .or_else(|| info.payload().downcast_ref::<String>().map(String::as_str));
+        let location = info
+            .location()
+            .map(|l| format!("{}:{}:{}", l.file(), l.line(), l.column()));
+        let combined = match (location, message) {
+            (Some(loc), Some(msg)) => format!("{loc}: {msg}"),
+            (Some(loc), None) => loc,
+            (None, Some(msg)) => msg.to_owned(),
+            (None, None) => return,
+        };
+        let sanitized: String = combined
+            .chars()
+            .map(|c| if c.is_control() { ' ' } else { c })
+            .take(512)
+            .collect();
+        let _ = LAST_PANIC.try_with(|slot| {
+            if let Ok(mut slot) = slot.try_borrow_mut() {
+                *slot = Some(sanitized);
+            }
+        });
+    }));
 }
 pub fn progress(value: serde_json::Value) {
     let _ = writeln!(std::io::stderr().lock(), "{value}");
@@ -134,8 +176,11 @@ mod tests {
     use super::*;
     #[test]
     fn panic_is_contained_and_following_task_runs() {
+        install();
         let r: Result<()> = guard("test.panic", || panic!("controlled fault"));
-        assert!(r.is_err());
+        let err = r.err().unwrap();
+        assert!(err.to_string().contains("controlled fault"));
+        assert!(!err.to_string().contains("panicked at"));
         assert_eq!(guard("test.next", || Ok(42)).ok(), Some(42));
     }
 }

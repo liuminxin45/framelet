@@ -190,6 +190,22 @@ impl Sessions {
             json!({"session_id":id,"state":"starting","terminal":false,"next":"poll recording_status until recording, then operate the UI; stop_recording saves; cancel_recording discards unfinished output"}),
         )
     }
+    pub fn wait_check(&mut self, id: &str) -> Result<(bool, bool)> {
+        self.reap();
+        if let Some(s) = self.active.as_ref().filter(|s| s.id == id) {
+            let phase = s.control.phase.load(Ordering::Relaxed);
+            let stop_or_cancel = s.control.stop.load(Ordering::Relaxed)
+                || s.control.cancel.load(Ordering::Relaxed);
+            let ready = !stop_or_cancel
+                && phase == 1
+                && s.control.samples.load(Ordering::Relaxed) > 0;
+            return Ok((false, ready));
+        }
+        if self.history.iter().any(|s| s["session_id"] == id) {
+            return Ok((true, false));
+        }
+        anyhow::bail!("unknown or expired session_id")
+    }
     pub fn status(&mut self, id: &str) -> Result<Value> {
         self.reap();
         if let Some(s) = self.active.as_ref().filter(|s| s.id == id) {
@@ -256,8 +272,13 @@ impl Drop for Sessions {
             } else {
                 s.control.cancel.store(true, Ordering::Relaxed);
             }
+            let timeout = if s.series_root.is_some() {
+                crate::worker::SERIES_STOP_TIMEOUT + Duration::from_secs(2)
+            } else {
+                crate::worker::SINGLE_STOP_TIMEOUT + Duration::from_secs(2)
+            };
             let wait = Instant::now();
-            while !s.worker.is_finished() && wait.elapsed() < Duration::from_secs(17) {
+            while !s.worker.is_finished() && wait.elapsed() < timeout {
                 std::thread::sleep(Duration::from_millis(10));
             }
         }

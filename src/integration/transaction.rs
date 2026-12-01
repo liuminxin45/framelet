@@ -230,26 +230,39 @@ pub(super) fn recover(layout: &Layout) -> Result<()> {
         let data = config.render(plan.entry_after.as_ref())?;
         if let Some(before) = &before {
             std::fs::create_dir_all(&layout.backup)?;
-            ensure!(
-                std::fs::read_dir(&layout.backup)?.take(129).count() < 128,
-                "backup budget reached; archive private integration backups before retrying"
-            );
-            let file =
-                layout
-                    .backup
-                    .join(format!("{}-{}.backup", layout.client.name(), hash(before)?));
+            let prefix = format!("{}-", layout.client.name());
+            let file = layout
+                .backup
+                .join(format!("{prefix}{}.backup", hash(before)?));
+            rotate_backups(&layout.backup, &prefix, &file)?;
             if !file.try_exists()? {
+                ensure!(
+                    std::fs::read_dir(&layout.backup)?.take(129).count() < 128,
+                    "backup budget reached; archive private integration backups before retrying"
+                );
                 let mut stage = crate::storage::StagedFile::new(&file)?;
                 stage.file.write_all(before)?;
                 stage.publish(&file)?;
             }
         }
         std::fs::create_dir_all(layout.config.parent().context("config parent")?)?;
+        let limit = super::config::CONFIG_LIMIT;
         ensure!(
-            read_optional(&layout.config, 8 * 1024 * 1024)? == before,
+            data.len() as u64 <= limit,
+            "integration output exceeds byte budget"
+        );
+        if layout.config.try_exists()? {
+            ensure!(
+                layout.config.symlink_metadata()?.file_type().is_file(),
+                "integration target must be a regular file"
+            );
+        }
+        let stage = crate::storage::stage_bytes(&layout.config, &data)?;
+        ensure!(
+            read_optional(&layout.config, limit)? == before,
             "client config changed concurrently; retry to preserve those changes"
         );
-        replace(&layout.config, &data, 8 * 1024 * 1024)?;
+        crate::storage::commit_replace(stage, &layout.config)?;
     }
     if let Some(after) = &plan.after {
         crate::storage::replace_json_bounded(&layout.state, after, 2 * 1024 * 1024)?;
@@ -271,6 +284,29 @@ pub(super) fn recover(layout: &Layout) -> Result<()> {
         }
     }
     std::fs::remove_file(&layout.journal)?;
+    Ok(())
+}
+fn rotate_backups(dir: &Path, prefix: &str, keep: &Path) -> Result<()> {
+    let mut owned: Vec<_> = std::fs::read_dir(dir)?
+        .filter_map(Result::ok)
+        .filter(|entry| {
+            let name = entry.file_name();
+            let name = name.to_string_lossy();
+            name.starts_with(prefix) && name.ends_with(".backup") && entry.path() != keep
+        })
+        .filter_map(|entry| {
+            entry
+                .metadata()
+                .ok()
+                .filter(|m| m.is_file())
+                .map(|m| (m.modified().ok(), entry.path()))
+        })
+        .collect();
+    owned.sort_by_key(|entry| entry.0);
+    let excess = owned.len().saturating_sub(15);
+    for (_, old) in owned.into_iter().take(excess) {
+        let _ = std::fs::remove_file(old);
+    }
     Ok(())
 }
 fn replace(path: &Path, bytes: &[u8], limit: usize) -> Result<()> {

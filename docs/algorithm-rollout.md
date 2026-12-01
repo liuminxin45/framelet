@@ -1,6 +1,6 @@
 # Review algorithm rollout / 复核算法分批优化
 
-This development series keeps the current 23-tool API and all input/content validation. No runtime dependencies are added. Published v0.4.0 assets remain immutable; candidate binaries are identified by SHA-256.
+This development series keeps the current 25-tool API and all input/content validation. No runtime dependencies are added. Published v0.4.0 assets remain immutable; candidate binaries are identified by SHA-256.
 
 Batch 1: group probes and overviews use one index snapshot and validate each unique selected part once. A request retains input leases until decoding/export completes; the group index may still advance independently. Timestamps use binary interval lookup, preserve caller ordering/duplicates, and reject uncommitted gaps. `work.index_reads` and `work.segment_validations` report actual request-level work.
 

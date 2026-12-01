@@ -9,6 +9,9 @@ use std::{
     time::{Duration, Instant},
 };
 const BUDGET: usize = 64 * 1024 * 1024;
+const FRAME_BUDGET: usize = 32 * 1024 * 1024;
+const FRESH: Duration = Duration::from_secs(300);
+const MAX_BUCKET_ENTRIES: usize = 8;
 struct Entry {
     key: PathBuf,
     kind: TypeId,
@@ -38,6 +41,14 @@ pub fn get_tag<T: Any + Send + Sync>(
     files: &[PathBuf],
     tag: &str,
     load: impl FnOnce() -> Result<(T, usize)>,
+) -> Result<Arc<T>> {
+    get_with_stamp(path, files, tag, |_| load())
+}
+pub fn get_with_stamp<T: Any + Send + Sync>(
+    path: &Path,
+    files: &[PathBuf],
+    tag: &str,
+    load: impl FnOnce(&[Option<String>]) -> Result<(T, usize)>,
 ) -> Result<Arc<T>> {
     let key = path.canonicalize()?;
     let mut leases = Vec::new();
@@ -77,7 +88,7 @@ pub fn get_tag<T: Any + Send + Sync>(
                 && e.kind == TypeId::of::<T>()
                 && e.tag == tag
                 && e.stamp == stamp
-                && e.touched.elapsed() < Duration::from_secs(30)
+                && e.touched.elapsed() < FRESH
         }) {
             let mut entry = cache.entries.remove(index)?;
             entry.touched = Instant::now();
@@ -93,7 +104,7 @@ pub fn get_tag<T: Any + Send + Sync>(
     if let Some(value) = found {
         return Ok(value);
     }
-    let (value, bytes) = load()?;
+    let (value, bytes) = load(&stamp)?;
     // Prove that optional sidecars did not appear/disappear while loading.
     for (file, expected) in files.iter().zip(&stamp) {
         ensure!(
@@ -102,7 +113,9 @@ pub fn get_tag<T: Any + Send + Sync>(
         );
     }
     let value = Arc::new(value);
-    if bytes <= BUDGET {
+    let is_frame = tag.starts_with("frame:");
+    let bucket_limit = if is_frame { FRAME_BUDGET } else { BUDGET };
+    if bytes <= bucket_limit {
         CACHE.with(|cache| {
             let mut cache = cache.borrow_mut();
             let mut i = 0;
@@ -118,8 +131,43 @@ pub fn get_tag<T: Any + Send + Sync>(
                     i += 1;
                 }
             }
-            while cache.entries.len() >= 8 || cache.bytes.saturating_add(bytes) > BUDGET {
-                if let Some(e) = cache.entries.pop_front() {
+            loop {
+                let bucket_count = cache
+                    .entries
+                    .iter()
+                    .filter(|e| e.tag.starts_with("frame:") == is_frame)
+                    .count();
+                let frame_bytes: usize = cache
+                    .entries
+                    .iter()
+                    .filter(|e| e.tag.starts_with("frame:"))
+                    .map(|e| e.bytes)
+                    .sum();
+                let over_bucket = bucket_count >= MAX_BUCKET_ENTRIES
+                    || (is_frame && frame_bytes.saturating_add(bytes) > FRAME_BUDGET);
+                if !over_bucket {
+                    break;
+                }
+                if let Some(pos) = cache
+                    .entries
+                    .iter()
+                    .position(|e| e.tag.starts_with("frame:") == is_frame)
+                    && let Some(e) = cache.entries.remove(pos)
+                {
+                    cache.bytes = cache.bytes.saturating_sub(e.bytes);
+                } else {
+                    break;
+                }
+            }
+            while cache.bytes.saturating_add(bytes) > BUDGET {
+                let pos = cache
+                    .entries
+                    .iter()
+                    .position(|e| e.tag.starts_with("frame:"))
+                    .or(if cache.entries.is_empty() { None } else { Some(0) });
+                if let Some(pos) = pos
+                    && let Some(e) = cache.entries.remove(pos)
+                {
                     cache.bytes = cache.bytes.saturating_sub(e.bytes);
                 } else {
                     break;

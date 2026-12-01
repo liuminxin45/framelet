@@ -5,7 +5,74 @@ use std::{
     fs::{File, OpenOptions},
     io::BufWriter,
     path::{Path, PathBuf},
+    sync::Arc,
 };
+
+const EMPTY_COLOR: u32 = 0;
+
+struct ColorMap {
+    keys: [u32; 512],
+    vals: [u8; 512],
+    len: usize,
+}
+impl Default for ColorMap {
+    fn default() -> Self {
+        Self {
+            keys: [EMPTY_COLOR; 512],
+            vals: [0; 512],
+            len: 0,
+        }
+    }
+}
+impl ColorMap {
+    #[inline]
+    fn key(p: [u8; 3]) -> u32 {
+        0x0100_0000 | (u32::from(p[0]) << 16) | (u32::from(p[1]) << 8) | u32::from(p[2])
+    }
+    #[inline]
+    fn get(&self, p: [u8; 3]) -> Option<u8> {
+        let k = Self::key(p);
+        let mut slot = (k.wrapping_mul(0x9E37_79B1) >> 23) as usize & 511;
+        loop {
+            let entry = self.keys[slot];
+            if entry == k {
+                return Some(self.vals[slot]);
+            }
+            if entry == EMPTY_COLOR {
+                return None;
+            }
+            slot = (slot + 1) & 511;
+        }
+    }
+    #[inline]
+    fn insert(&mut self, p: [u8; 3], val: u8) {
+        let k = Self::key(p);
+        let mut slot = (k.wrapping_mul(0x9E37_79B1) >> 23) as usize & 511;
+        loop {
+            let entry = self.keys[slot];
+            if entry == EMPTY_COLOR || entry == k {
+                if entry == EMPTY_COLOR {
+                    self.len += 1;
+                }
+                self.keys[slot] = k;
+                self.vals[slot] = val;
+                return;
+            }
+            slot = (slot + 1) & 511;
+        }
+    }
+    #[inline]
+    fn clear(&mut self) {
+        if self.len > 0 {
+            self.keys.fill(EMPTY_COLOR);
+            self.len = 0;
+        }
+    }
+    #[inline]
+    fn len(&self) -> usize {
+        self.len
+    }
+}
 
 // Single pending frame: stationary time is merged without retaining a recording in RAM.
 pub struct GifWriter {
@@ -15,7 +82,7 @@ pub struct GifWriter {
     crop: Vec<u8>,
     index_spare: Vec<u8>,
     palette: Vec<u8>,
-    palette_map: std::collections::HashMap<[u8; 3], u8>,
+    palette_map: ColorMap,
     metrics: crate::encode_metrics::Metrics,
     pending: Option<Frame<'static>>,
     width: u16,
@@ -28,10 +95,8 @@ pub struct GifWriter {
     partial: PathBuf,
     committed: bool,
     limit: u64,
-    timeline: Option<crate::timeline::Recorder>,
     _lease: crate::file_guard::Lease,
     _work_lease: Option<crate::file_guard::Lease>,
-    _pending: Option<crate::transaction::Pending>,
     preserve_partial: bool,
     capture_fps: Option<u32>,
     short_delay_frames: u64,
@@ -124,43 +189,30 @@ impl GifWriter {
             partial,
             committed: false,
             limit: 256 * 1024 * 1024,
-            timeline: None,
             _lease: lease,
             _work_lease: work_lease,
-            _pending: None,
             preserve_partial: work.is_some(),
             capture_fps: None,
             short_delay_frames: 0,
             merge_identical: true,
         })
     }
-    pub fn track(
-        &mut self,
-        region: crate::capture::Region,
-        masks: &[crate::capture::Region],
-    ) -> Result<()> {
-        crate::timeline::available(&self.path)?;
-        self._pending = Some(crate::transaction::begin(&self.path)?);
-        self.timeline = Some(crate::timeline::Recorder::new(
-            region,
-            self.width as u32,
-            self.height as u32,
-            masks,
-        )?);
-        Ok(())
+    pub fn take_spare_rgb(&mut self) -> Vec<u8> {
+        std::mem::take(&mut self.spare_rgb)
+    }
+    pub fn estimated_bytes(&self) -> u64 {
+        self.enc.as_ref().map_or(0, |enc| {
+            enc.get_ref().get_ref().written() + enc.get_ref().buffer().len() as u64
+        })
     }
     pub fn capture(&mut self, grab: &crate::capture::RecordingSource) -> Result<Vec<u8>> {
         let began = std::time::Instant::now();
-        let at = self.timeline.as_ref().map(|t| t.begin());
         let mut pixels = std::mem::take(&mut self.spare_rgb);
         let reused = grab.rgb_into(&mut pixels)?;
         self.metrics
             .capture_backend
             .get_or_insert_with(|| grab.name().into());
         self.metrics.reused_window_snapshots += u64::from(reused);
-        if let (Some(t), Some(at)) = (self.timeline.as_mut(), at) {
-            t.captured(at);
-        }
         self.observe_capture(began.elapsed());
         Ok(pixels)
     }
@@ -193,15 +245,6 @@ impl GifWriter {
             .get_ref()
             .snapshot()
     }
-    fn mapped(&mut self, delay: u16) {
-        if let Some(t) = &mut self.timeline {
-            t.pushed(
-                (self.duration_cs - u64::from(delay)) * 10_000,
-                self.duration_cs * 10_000,
-                self.frames,
-            );
-        }
-    }
     pub fn set_limit(&mut self, bytes: u64) {
         self.limit = bytes;
     }
@@ -209,18 +252,8 @@ impl GifWriter {
         self.merge_identical = merge;
         self.metrics.merge_identical = Some(merge);
     }
-    pub fn process_markers(&mut self, control: &crate::recording::Control) -> Result<()> {
-        let recorder = self
-            .timeline
-            .as_mut()
-            .context("marker timeline unavailable")?;
-        recorder.process_markers(control)
-    }
     pub fn set_capture_fps(&mut self, fps: u32) {
         self.capture_fps = Some(fps);
-        if let Some(t) = &mut self.timeline {
-            t.data.capture_fps = Some(fps);
-        }
         self.metrics.target_fps = Some(fps);
     }
     fn playback(&self) -> Option<PlaybackInfo> {
@@ -274,10 +307,7 @@ impl GifWriter {
                 .as_mut()
                 .context("GIF encoder is closed")?
                 .write_frame(&frame)?;
-            ensure!(
-                std::fs::metadata(&self.partial)?.len() <= self.limit,
-                ByteBudgetExceeded
-            );
+            ensure!(self.estimated_bytes() <= self.limit, ByteBudgetExceeded);
             self.frames += 1;
             if let std::borrow::Cow::Owned(buffer) = frame.buffer {
                 self.index_spare = buffer;
@@ -300,65 +330,139 @@ impl GifWriter {
         ensure!(delay > 0, "GIF delay must be positive");
         self.samples += 1;
         self.duration_cs += u64::from(delay);
-        if self.merge_identical
-            && rgb == self.previous
-            && self
-                .pending
-                .as_ref()
-                .is_some_and(|f| u32::from(f.delay) + u32::from(delay) <= 65535)
-        {
-            self.pending
-                .as_mut()
-                .context("missing pending GIF frame")?
-                .delay += delay;
-            self.mapped(delay);
-            self.metrics.merged_samples += 1;
-            self.spare_rgb = rgb;
-            return Ok(());
-        }
-        if !self.merge_identical && rgb == self.previous && !self.previous.is_empty() {
-            self.flush()?;
-            self.pending = Some(Frame {
-                width: 1,
-                height: 1,
-                delay,
-                dispose: DisposalMethod::Keep,
-                transparent: Some(0),
-                palette: Some(vec![0, 0, 0, 0, 0, 0]),
-                buffer: std::borrow::Cow::Owned(vec![0]),
-                ..Frame::default()
-            });
-            self.mapped(delay);
-            self.spare_rgb = rgb;
-            return Ok(());
-        }
-        let (x, y, w, h) = bounds(
+        let rect = bounds(
             &self.previous,
             &rgb,
             self.width as usize,
             self.height as usize,
         );
+        let (x, y, w, h) = match rect {
+            None if self.merge_identical
+                && self
+                    .pending
+                    .as_ref()
+                    .is_some_and(|f| u32::from(f.delay) + u32::from(delay) <= 65535) =>
+            {
+                self.pending
+                    .as_mut()
+                    .context("missing pending GIF frame")?
+                    .delay += delay;
+                self.metrics.merged_samples += 1;
+                self.spare_rgb = rgb;
+                return Ok(());
+            }
+            None if !self.merge_identical && !self.previous.is_empty() => {
+                self.flush()?;
+                self.pending = Some(Frame {
+                    width: 1,
+                    height: 1,
+                    delay,
+                    dispose: DisposalMethod::Keep,
+                    transparent: Some(0),
+                    palette: Some(vec![0, 0, 0, 0, 0, 0]),
+                    buffer: std::borrow::Cow::Owned(vec![0]),
+                    ..Frame::default()
+                });
+                self.spare_rgb = rgb;
+                return Ok(());
+            }
+            None => (0, 0, 1, 1),
+            Some(rect) => rect,
+        };
         self.flush()?;
-        let mut crop = std::mem::take(&mut self.crop);
-        crop.clear();
-        crop.reserve(w * h * 3);
-        for row in y..y + h {
-            crop.extend_from_slice(
-                &rgb[(row * self.width as usize + x) * 3..(row * self.width as usize + x + w) * 3],
-            );
-        }
         let began = std::time::Instant::now();
-        let mut frame = self.quantize(w as u16, h as u16, &crop);
+        let mut frame = if !self.previous.is_empty()
+            && let Some(transparent) =
+                self.quantize_transparent(x, y, w as u16, h as u16, &rgb)
+        {
+            transparent
+        } else {
+            let mut crop = std::mem::take(&mut self.crop);
+            crop.clear();
+            crop.reserve(w * h * 3);
+            for row in y..y + h {
+                crop.extend_from_slice(
+                    &rgb[(row * self.width as usize + x) * 3
+                        ..(row * self.width as usize + x + w) * 3],
+                );
+            }
+            let frame = self.quantize(w as u16, h as u16, &crop);
+            self.crop = crop;
+            frame
+        };
         self.metrics.quantize_us += crate::encode_metrics::micros(began.elapsed());
-        self.crop = crop;
         frame.left = x as u16;
         frame.top = y as u16;
         frame.delay = delay;
         frame.dispose = DisposalMethod::Keep;
         self.pending = Some(frame);
         self.spare_rgb = std::mem::replace(&mut self.previous, rgb);
-        self.mapped(delay);
         Ok(())
+    }
+    fn quantize_transparent(
+        &mut self,
+        x: usize,
+        y: usize,
+        w: u16,
+        h: u16,
+        rgb: &[u8],
+    ) -> Option<Frame<'static>> {
+        let total = usize::from(w) * usize::from(h);
+        if total < 4 {
+            return None;
+        }
+        let stride = usize::from(self.width);
+        let mut unchanged = 0usize;
+        for row in y..y + usize::from(h) {
+            let start = (row * stride + x) * 3;
+            let end = start + usize::from(w) * 3;
+            for (cur, prev) in rgb[start..end]
+                .as_chunks::<3>()
+                .0
+                .iter()
+                .zip(self.previous[start..end].as_chunks::<3>().0)
+            {
+                if cur == prev {
+                    unchanged += 1;
+                }
+            }
+        }
+        if unchanged == 0 || unchanged * 8 < total {
+            return None;
+        }
+        let mut indices = std::mem::take(&mut self.index_spare);
+        indices.clear();
+        indices.reserve(total);
+        let mut palette = Vec::with_capacity(256 * 3);
+        palette.extend_from_slice(&[0, 0, 0]);
+        let mut map = ColorMap::default();
+        for row in y..y + usize::from(h) {
+            let start = (row * stride + x) * 3;
+            let end = start + usize::from(w) * 3;
+            for (cur, prev) in rgb[start..end]
+                .as_chunks::<3>()
+                .0
+                .iter()
+                .zip(self.previous[start..end].as_chunks::<3>().0)
+            {
+                if cur == prev {
+                    indices.push(0);
+                } else if let Some(index) = map.get(*cur) {
+                    indices.push(index);
+                } else {
+                    if map.len() == 255 {
+                        self.index_spare = indices;
+                        return None;
+                    }
+                    let index = (map.len() + 1) as u8;
+                    map.insert(*cur, index);
+                    palette.extend_from_slice(cur);
+                    indices.push(index);
+                }
+            }
+        }
+        self.metrics.exact_palette_frames += 1;
+        Some(Frame::from_palette_pixels(w, h, indices, palette, Some(0)))
     }
     fn quantize(&mut self, w: u16, h: u16, rgb: &[u8]) -> Frame<'static> {
         let mut indices = std::mem::take(&mut self.index_spare);
@@ -366,7 +470,7 @@ impl GifWriter {
         indices.reserve(rgb.len() / 3);
         let mut missing = false;
         for pixel in rgb.as_chunks::<3>().0 {
-            if let Some(&index) = self.palette_map.get(pixel) {
+            if let Some(index) = self.palette_map.get(*pixel) {
                 indices.push(index);
             } else {
                 missing = true;
@@ -378,7 +482,7 @@ impl GifWriter {
             self.palette_map.clear();
             indices.clear();
             for pixel in rgb.as_chunks::<3>().0 {
-                let index = if let Some(&index) = self.palette_map.get(pixel) {
+                let index = if let Some(index) = self.palette_map.get(*pixel) {
                     index
                 } else {
                     if self.palette_map.len() == 256 {
@@ -399,8 +503,7 @@ impl GifWriter {
         self.metrics.exact_palette_frames += 1;
         Frame::from_palette_pixels(w, h, indices, self.palette.clone(), None)
     }
-    pub fn finish(mut self) -> Result<Stats> {
-        let finalize = std::time::Instant::now();
+    fn finalize_file(&mut self) -> Result<Stats> {
         ensure!(self.samples > 0, "recording contains no frames");
         self.flush()?;
         let enc = self.enc.take().context("GIF encoder already finalized")?;
@@ -414,8 +517,7 @@ impl GifWriter {
         crate::storage::publish_file(&writer.get_ref().file, &self.path)?;
         self.committed = true;
         drop(writer);
-        let cleanup_warnings = Vec::new();
-        let mut stats = Stats {
+        Ok(Stats {
             output: self.path.clone(),
             width: self.width,
             height: self.height,
@@ -425,48 +527,17 @@ impl GifWriter {
             bytes: final_bytes,
             timeline: None,
             manifest: None,
-            warnings: cleanup_warnings,
+            warnings: Vec::new(),
             playback: self.playback(),
             capture_metrics: self.capture_metrics(self.duration_cs * 10),
-        };
-        if let Some(t) = self.timeline.take() {
-            match crate::runtime::guard("timeline.finalize", || Ok(t.finish(&stats))) {
-                Ok(data) => {
-                    stats.warnings.extend(data.warnings.iter().cloned());
-                    if data.dropped_events > 0 {
-                        stats
-                            .warnings
-                            .push(format!("{} mouse events dropped", data.dropped_events));
-                    }
-                    match crate::timeline::publish(&self.path, &data) {
-                        Ok(p) => stats.timeline = Some(p),
-                        Err(e) => {
-                            crate::runtime::report("timeline.publish", &e);
-                            stats
-                                .warnings
-                                .push(format!("GIF saved; timeline publication failed: {e}"));
-                        }
-                    }
-                }
-                Err(e) => {
-                    crate::runtime::report("timeline.finalize", &e);
-                    stats
-                        .warnings
-                        .push("GIF saved; timeline finalization failed".into());
-                }
-            }
-        }
-        if self._pending.is_some() && stats.timeline.is_some() {
-            match crate::transaction::complete(&self.path) {
-                Ok(p) => stats.manifest = Some(p),
-                Err(e) => {
-                    crate::runtime::report("transaction.complete", &e);
-                    stats
-                        .warnings
-                        .push(format!("GIF saved; transaction incomplete: {e}"));
-                }
-            }
-        }
+        })
+    }
+    pub(crate) fn finish_media(mut self) -> Result<Stats> {
+        self.finish()
+    }
+    pub fn finish(mut self) -> Result<Stats> {
+        let finalize = std::time::Instant::now();
+        let mut stats = self.finalize_file()?;
         self.metrics.finalize_us = crate::encode_metrics::micros(finalize.elapsed());
         stats.capture_metrics = self.capture_metrics(stats.duration_ms);
         Ok(stats)
@@ -507,27 +578,50 @@ pub struct PlaybackInfo {
     /// Chromium stretches <=10ms GIF delays to 100ms. This is informational, not trace loss.
     pub browser_timing_warning: bool,
 }
-fn bounds(a: &[u8], b: &[u8], w: usize, h: usize) -> (usize, usize, usize, usize) {
+fn bounds(a: &[u8], b: &[u8], w: usize, h: usize) -> Option<(usize, usize, usize, usize)> {
     if a.len() != b.len() {
-        return (0, 0, w, h);
+        return Some((0, 0, w, h));
     }
-    let (mut minx, mut miny, mut maxx, mut maxy) = (w, h, 0, 0);
-    for y in 0..h {
-        for x in 0..w {
-            let i = (y * w + x) * 3;
-            if a[i..i + 3] != b[i..i + 3] {
-                minx = minx.min(x);
-                maxx = maxx.max(x);
-                miny = miny.min(y);
-                maxy = maxy.max(y);
+    let stride = w * 3;
+    let Some(miny) = (0..h).find(|&y| {
+        let row = y * stride;
+        a[row..row + stride] != b[row..row + stride]
+    }) else {
+        return None;
+    };
+    let maxy = (miny..h)
+        .rfind(|&y| {
+            let row = y * stride;
+            a[row..row + stride] != b[row..row + stride]
+        })
+        .unwrap_or(miny);
+    let (mut minx, mut maxx) = (w, 0usize);
+    for y in miny..=maxy {
+        let row = y * stride;
+        let a_row = &a[row..row + stride];
+        let b_row = &b[row..row + stride];
+        if a_row == b_row {
+            continue;
+        }
+        for x in 0..minx {
+            let i = x * 3;
+            if a_row[i..i + 3] != b_row[i..i + 3] {
+                minx = x;
+                break;
             }
         }
+        for x in (maxx.max(minx)..w).rev() {
+            let i = x * 3;
+            if a_row[i..i + 3] != b_row[i..i + 3] {
+                maxx = x;
+                break;
+            }
+        }
+        if minx == 0 && maxx + 1 == w {
+            break;
+        }
     }
-    if minx == w {
-        (0, 0, 1, 1)
-    } else {
-        (minx, miny, maxx - minx + 1, maxy - miny + 1)
-    }
+    Some((minx, miny, maxx - minx + 1, maxy - miny + 1))
 }
 
 pub fn screenshot(path: &Path, width: u32, height: u32, rgb: &[u8]) -> Result<serde_json::Value> {
@@ -608,14 +702,58 @@ pub fn edit(
     )
 }
 
+struct CachedFrame {
+    at: u64,
+    delay_ms: u64,
+    w: u32,
+    h: u32,
+    rgb: Vec<u8>,
+}
+struct CachedEditFrames {
+    frames: Vec<CachedFrame>,
+    bytes: usize,
+    overflowed: bool,
+    complete: bool,
+    last_seen_end: f64,
+    work: crate::frames::DecodeStats,
+}
+const EDIT_CACHE_BUDGET: usize = 64 * 1024 * 1024;
+struct EditContext<'a> {
+    input: &'a Path,
+    output: &'a Path,
+    width: u32,
+    height: u32,
+    source_timeline: Option<&'a crate::timeline::Data>,
+    cache: Option<&'a mut CachedEditFrames>,
+}
+
 pub fn edit_advanced(input: &Path, output: &Path, options: EditOptions<'_>) -> Result<EditResult> {
     ensure!(
         !options.auto_compress || options.max_bytes.is_some(),
         "auto_compress requires max_bytes"
     );
     let _lease = crate::file_guard::Lease::input(input)?;
+    let header = gif::DecodeOptions::new().read_info(File::open(input)?)?;
+    let (width, height) = (u32::from(header.width()), u32::from(header.height()));
+    let source_timeline = crate::timeline::load(input)?;
+    let mut cache = options.auto_compress.then(|| CachedEditFrames {
+        frames: Vec::new(),
+        bytes: 0,
+        overflowed: false,
+        complete: false,
+        last_seen_end: 0.0,
+        work: crate::frames::DecodeStats::default(),
+    });
     for bits in [8, 4, 2] {
-        match edit_attempt(input, output, options, bits) {
+        let ctx = EditContext {
+            input,
+            output,
+            width,
+            height,
+            source_timeline: source_timeline.as_ref(),
+            cache: cache.as_mut(),
+        };
+        match edit_attempt(ctx, options, bits) {
             Err(error)
                 if options.auto_compress
                     && bits > 2
@@ -636,11 +774,18 @@ impl std::fmt::Display for ByteBudgetExceeded {
 impl std::error::Error for ByteBudgetExceeded {}
 
 fn edit_attempt(
-    input: &Path,
-    output: &Path,
+    ctx: EditContext<'_>,
     options: EditOptions<'_>,
     color_bits: u8,
 ) -> Result<EditResult> {
+    let EditContext {
+        input,
+        output,
+        width,
+        height,
+        source_timeline,
+        mut cache,
+    } = ctx;
     let EditOptions {
         start,
         end,
@@ -693,9 +838,6 @@ fn edit_attempt(
             && ranges.windows(2).all(|w| w[0].1 <= w[1].0),
         "ranges must be ordered, non-overlapping and finite"
     );
-    let _input_lease = crate::file_guard::Lease::input(input)?;
-    let header = gif::DecodeOptions::new().read_info(File::open(input)?)?;
-    let (width, height) = (u32::from(header.width()), u32::from(header.height()));
     let valid = |r: &crate::capture::Region| {
         r.x >= 0
             && r.y >= 0
@@ -708,12 +850,11 @@ fn edit_attempt(
         crop.as_ref().is_none_or(valid) && masks.iter().all(valid),
         "crop and masks must fit the source image"
     );
-    let source_timeline = crate::timeline::load(input)?;
     ensure!(
         !highlight_clicks || source_timeline.is_some(),
         "click highlighting requires a recorded input timeline"
     );
-    if let Some(data) = &source_timeline {
+    if let Some(data) = source_timeline {
         ensure!(
             masks.is_empty() || data.warnings.len() < 63,
             "timeline warning limit prevents safe redaction"
@@ -785,14 +926,12 @@ fn edit_attempt(
     let mut timing_error = 0.0;
     let mut output_cs = 0u64;
     let mut last_seen_end = 0.0f64;
-    let work = crate::frames::scan(
-        input,
-        |_, at, delay, _, _| {
-            ranges.iter().any(|(start, end)| {
-                (at + delay) as f64 / 1000. > *start && (at as f64 / 1000.) < *end
-            })
-        },
-        |_, at, delay_ms, w, h, rgb| {
+    let replay_cached = cache
+        .as_deref()
+        .is_some_and(|c| c.complete && !c.overflowed);
+    let work = {
+        let mut process_frame =
+            |at: u64, delay_ms: u64, w: u32, h: u32, rgb: &[u8]| -> Result<bool> {
             let time = at as f64 / 1000.0;
             let next = (at + delay_ms) as f64 / 1000.0;
             last_seen_end = next;
@@ -925,8 +1064,83 @@ fn edit_attempt(
                 }
             }
             Ok(next < ranges.last().map_or(0.0, |r| r.1))
-        },
-    )?;
+        };
+        if replay_cached {
+            let c = cache.as_ref().context("missing edit frame cache")?;
+            last_seen_end = c.last_seen_end;
+            for f in &c.frames {
+                if !process_frame(f.at, f.delay_ms, f.w, f.h, &f.rgb)? {
+                    break;
+                }
+            }
+            crate::frames::DecodeStats {
+                decoded_frames: c.work.decoded_frames,
+                converted_frames: c.work.converted_frames,
+                composited_pixels: c.work.composited_pixels,
+            }
+        } else {
+            if let Some(c) = cache.as_deref_mut()
+                && !c.overflowed
+            {
+                c.frames.clear();
+                c.bytes = 0;
+                c.complete = false;
+            }
+            let scan_result = {
+                let mut populate = cache.as_deref_mut().filter(|c| !c.overflowed);
+                crate::frames::scan(
+                    input,
+                    |_, at, delay, _, _| {
+                        ranges.iter().any(|(start, end)| {
+                            (at + delay) as f64 / 1000. > *start && (at as f64 / 1000.) < *end
+                        })
+                    },
+                    |_, at, delay_ms, w, h, rgb| {
+                        if let Some(c) = populate.as_deref_mut() {
+                            c.last_seen_end = (at + delay_ms) as f64 / 1000.0;
+                            if !rgb.is_empty() {
+                                if c.bytes.saturating_add(rgb.len()) <= EDIT_CACHE_BUDGET {
+                                    c.bytes += rgb.len();
+                                    c.frames.push(CachedFrame {
+                                        at,
+                                        delay_ms,
+                                        w,
+                                        h,
+                                        rgb: rgb.to_vec(),
+                                    });
+                                } else {
+                                    c.overflowed = true;
+                                    c.frames.clear();
+                                    c.bytes = 0;
+                                }
+                            }
+                        }
+                        process_frame(at, delay_ms, w, h, rgb)
+                    },
+                )
+            };
+            let work = match scan_result {
+                Ok(work) => work,
+                Err(err) => {
+                    if let Some(c) = cache.as_deref_mut() {
+                        c.frames.clear();
+                        c.bytes = 0;
+                        c.complete = false;
+                    }
+                    return Err(err);
+                }
+            };
+            if let Some(c) = cache.as_deref_mut().filter(|c| !c.overflowed) {
+                c.complete = true;
+                c.work = crate::frames::DecodeStats {
+                    decoded_frames: work.decoded_frames,
+                    converted_frames: work.converted_frames,
+                    composited_pixels: work.composited_pixels,
+                };
+            }
+            work
+        }
+    };
     ensure!(
         !explicit_ranges || ranges.last().is_some_and(|r| r.1 <= last_seen_end),
         "edit range exceeds source duration"
@@ -935,7 +1149,7 @@ fn edit_attempt(
     if let Some(data) = source_timeline {
         // A random-ID/remapping failure after media publication must not hide saved output.
         match crate::runtime::guard("timeline.edit.remap", || {
-            let mut data = crate::timeline::remap(data, &spans, &stats)?;
+            let mut data = crate::timeline::remap(data.clone(), &spans, &stats)?;
             crate::timeline::transform_coordinates(&mut data, crop, masks)?;
             Ok(data)
         }) {
@@ -977,15 +1191,14 @@ fn edit_attempt(
     })
 }
 pub fn inspect(input: &Path) -> Result<serde_json::Value> {
-    Ok(inventory(input)?.0)
+    Ok(inventory(input)?.0.clone())
 }
-pub(crate) fn inventory(input: &Path) -> Result<(serde_json::Value, Vec<(u64, u64)>)> {
-    let value = crate::review_cache::get(input, &[input.to_path_buf()], || {
+pub(crate) fn inventory(input: &Path) -> Result<Arc<(serde_json::Value, Vec<(u64, u64)>)>> {
+    crate::review_cache::get(input, &[input.to_path_buf()], || {
         let value = inventory_uncached(input)?;
         let bytes = value.1.capacity() * 16 + 1024;
         Ok((value, bytes))
-    })?;
-    Ok((*value).clone())
+    })
 }
 fn inventory_uncached(input: &Path) -> Result<(serde_json::Value, Vec<(u64, u64)>)> {
     let _lease = crate::file_guard::Lease::input(input)?;
@@ -995,6 +1208,7 @@ fn inventory_uncached(input: &Path) -> Result<(serde_json::Value, Vec<(u64, u64)
     );
     let started = std::time::Instant::now();
     let mut options = gif::DecodeOptions::new();
+    options.skip_frame_decoding(true);
     options.set_memory_limit(gif::MemoryLimit::Bytes(
         std::num::NonZeroU64::new(16_777_216 * 4).context("invalid decoder limit")?,
     ));
@@ -1136,6 +1350,40 @@ mod tests {
         assert_eq!(s.stats.duration_ms, 100);
         std::fs::remove_file(p).unwrap();
         std::fs::remove_file(q).unwrap();
+    }
+    #[test]
+    fn intra_frame_transparency_preserves_exact_composited_pixels() {
+        let p = std::env::temp_dir().join(format!(
+            "framelet-trans-{}.gif",
+            crate::identity::new_id().unwrap()
+        ));
+        let mut w = GifWriter::new(&p, 16, 16, 10).unwrap();
+        let a = vec![10u8; 16 * 16 * 3];
+        let mut b = a.clone();
+        // L-shaped change so the bounding box covers most of the frame while >1/8 stays unchanged.
+        for y in 0..16 {
+            let i = (y * 16) * 3;
+            b[i..i + 3].copy_from_slice(&[200, 40, 20]);
+        }
+        for x in 0..16 {
+            let i = (15 * 16 + x) * 3;
+            b[i..i + 3].copy_from_slice(&[20, 200, 40]);
+        }
+        w.push(a.clone(), 10).unwrap();
+        w.push(b.clone(), 10).unwrap();
+        let stats = w.finish().unwrap();
+        assert_eq!(stats.capture_metrics.unwrap().exact_palette_frames, 2);
+        let mut decoded = Vec::new();
+        crate::frames::decode(
+            |_, _, _, _, _, rgb| {
+                decoded.push(rgb.to_vec());
+                Ok(true)
+            },
+            &p,
+        )
+        .unwrap();
+        assert_eq!(decoded, vec![a, b]);
+        std::fs::remove_file(p).unwrap();
     }
     #[test]
     fn invalid_options_and_empty_output() {

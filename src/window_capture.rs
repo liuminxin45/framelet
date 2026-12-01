@@ -1,6 +1,7 @@
 use crate::capture::Region;
 use anyhow::{Context as _, Result, ensure};
 use std::{
+    cell::{Cell, RefCell},
     sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
@@ -46,7 +47,13 @@ pub fn region(handle: u64) -> Result<Region> {
     }
 }
 
-type Latest = Arc<Mutex<Option<(u64, Vec<u8>)>>>;
+#[derive(Default)]
+struct SharedFrame {
+    generation: u64,
+    bgra: Vec<u8>,
+    error: Option<String>,
+}
+type Latest = Arc<Mutex<SharedFrame>>;
 struct Handler {
     latest: Latest,
     expected: Region,
@@ -66,24 +73,28 @@ impl GraphicsCaptureApiHandler for Handler {
     }
 
     fn on_frame_arrived(&mut self, frame: &mut Frame, _: InternalCaptureControl) -> Result<()> {
-        ensure!(
-            (frame.width(), frame.height()) == (self.expected.width, self.expected.height),
-            "WGC surface dimensions changed or differ from the initial window bounds"
-        );
-        let data = frame.buffer()?;
-        let pixels = data.as_nopadding_buffer(&mut self.scratch);
-        let mut lock = self
-            .latest
-            .lock()
-            .map_err(|_| anyhow::anyhow!("WGC frame buffer unavailable"))?;
-        let (generation, rgb) = lock.get_or_insert_with(Default::default);
-        *generation += 1;
-        rgb.clear();
-        rgb.reserve(pixels.len() / 4 * 3);
-        for p in pixels.as_chunks::<4>().0 {
-            rgb.extend_from_slice(&[p[2], p[1], p[0]]);
+        let result: Result<()> = (|| {
+            ensure!(
+                (frame.width(), frame.height()) == (self.expected.width, self.expected.height),
+                "WGC surface dimensions changed or differ from the initial window bounds"
+            );
+            let data = frame.buffer()?;
+            let pixels = data.as_nopadding_buffer(&mut self.scratch);
+            let mut lock = self
+                .latest
+                .lock()
+                .map_err(|_| anyhow::anyhow!("WGC frame buffer unavailable"))?;
+            lock.generation += 1;
+            lock.bgra.clear();
+            lock.bgra.extend_from_slice(pixels);
+            Ok(())
+        })();
+        if let Err(e) = &result
+            && let Ok(mut lock) = self.latest.lock()
+        {
+            lock.error = Some(format!("{e:#}"));
         }
-        Ok(())
+        result
     }
 }
 
@@ -92,7 +103,9 @@ pub struct WindowSource {
     expected: Region,
     latest: Latest,
     control: Option<CaptureControl<Handler, anyhow::Error>>,
-    last_generation: std::cell::Cell<u64>,
+    last_generation: Cell<u64>,
+    scratch_bgra: RefCell<Vec<u8>>,
+    cached_rgb: RefCell<Vec<u8>>,
 }
 impl WindowSource {
     pub fn new(handle: u64, expected: Region, cursor: bool) -> Result<Self> {
@@ -122,7 +135,9 @@ impl WindowSource {
             expected,
             latest,
             control: Some(control),
-            last_generation: std::cell::Cell::new(0),
+            last_generation: Cell::new(0),
+            scratch_bgra: RefCell::new(Vec::new()),
+            cached_rgb: RefCell::new(Vec::new()),
         })
     }
 
@@ -133,23 +148,55 @@ impl WindowSource {
                 region(self.handle)? == self.expected,
                 "WGC window moved or resized; the original timeline bounds no longer apply"
             );
-            ensure!(
-                !self
-                    .control
-                    .as_ref()
-                    .context("WGC capture unavailable")?
-                    .is_finished(),
-                "WGC session ended"
-            );
-            if let Some((generation, rgb)) = self
-                .latest
-                .lock()
-                .map_err(|_| anyhow::anyhow!("WGC buffer unavailable"))?
+            if self
+                .control
                 .as_ref()
+                .context("WGC capture unavailable")?
+                .is_finished()
             {
+                let reason = self.latest.lock().ok().and_then(|s| s.error.clone());
+                match reason {
+                    Some(err) => anyhow::bail!("WGC session ended: {err}"),
+                    None => anyhow::bail!("WGC session ended"),
+                }
+            }
+            let (generation, reused) = {
+                let lock = self
+                    .latest
+                    .lock()
+                    .map_err(|_| anyhow::anyhow!("WGC buffer unavailable"))?;
+                if lock.generation == 0 {
+                    (0, false)
+                } else if lock.generation == self.last_generation.get() {
+                    (lock.generation, true)
+                } else {
+                    let mut bgra = self.scratch_bgra.borrow_mut();
+                    bgra.clear();
+                    bgra.extend_from_slice(&lock.bgra);
+                    (lock.generation, false)
+                }
+            };
+            if generation > 0 {
+                if !reused {
+                    let bgra = self.scratch_bgra.borrow();
+                    let mut cached = self.cached_rgb.borrow_mut();
+                    cached.resize(bgra.len() / 4 * 3, 0);
+                    for (dst, p) in cached
+                        .as_chunks_mut::<3>()
+                        .0
+                        .iter_mut()
+                        .zip(bgra.as_chunks::<4>().0)
+                    {
+                        dst[0] = p[2];
+                        dst[1] = p[1];
+                        dst[2] = p[0];
+                    }
+                    self.last_generation.set(generation);
+                }
+                let cached = self.cached_rgb.borrow();
                 pixels.clear();
-                pixels.extend_from_slice(rgb);
-                return Ok(self.last_generation.replace(*generation) == *generation);
+                pixels.extend_from_slice(&cached);
+                return Ok(reused);
             }
             ensure!(
                 Instant::now() < deadline,

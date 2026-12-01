@@ -118,10 +118,8 @@ impl SeriesArgs {
                     .all(|c| c.is_alphanumeric() || c == '-' || c == '_'),
             "name must be 1..48 UTF-8 bytes of letters, digits, hyphens or underscores"
         );
-        let upper = self.name.to_ascii_uppercase();
         ensure!(
-            !["CON", "PRN", "AUX", "NUL"].contains(&upper.as_str())
-                && !(1..=9).any(|n| upper == format!("COM{n}") || upper == format!("LPT{n}")),
+            !crate::safety::is_reserved_windows_name(&self.name),
             "reserved Windows name"
         );
         ensure!(

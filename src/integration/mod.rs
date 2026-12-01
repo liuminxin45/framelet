@@ -114,13 +114,17 @@ impl Layout {
         let parent = config.parent().context("config parent missing")?;
         let key = hash(config.to_string_lossy().to_lowercase().as_bytes())?;
         let base = parent.join(".framelet-integrations");
+        let backup = std::env::var_os("LOCALAPPDATA")
+            .map(PathBuf::from)
+            .map(|p| p.join("Framelet").join("Integrations").join("Backups"))
+            .unwrap_or_else(|| base.join("backups"));
         Ok(Self {
             client: a.client,
             config,
             skill,
             state: base.join(format!("{}-{}.json", a.client.name(), &key[..16])),
             journal: base.join(format!("{}-{}.pending.json", a.client.name(), &key[..16])),
-            backup: base.join("backups"),
+            backup,
         })
     }
 }

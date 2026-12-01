@@ -169,7 +169,7 @@ pub fn single(
             Ok((frame, bytes))
         },
     )?;
-    let mut value = metadata(&frame, input, requested, reference.as_ref(), &options)?;
+    let mut value = metadata(&frame, input, requested, reference.as_deref(), &options)?;
     if let Some(output) = output {
         let result = crate::encode::screenshot(output, frame.w, frame.h, &frame.rgb)?;
         for key in ["output", "bytes", "warnings"] {
@@ -254,6 +254,9 @@ pub fn batch(
         .as_deref()
         .map(crate::frames::read_png)
         .transpose()?;
+    let mut ocr = find_text
+        .map(|_| super::ocr::Recognizer::new())
+        .transpose()?;
     let mut requested: BTreeMap<u64, Vec<usize>> = BTreeMap::new();
     for (i, &t) in times.iter().enumerate() {
         requested
@@ -286,11 +289,13 @@ pub fn batch(
                     h,
                     rgb: rgb.to_vec(),
                 };
-                let text_match = find_text
-                    .map(|query| super::ocr::contains(rgb, w, h, query))
+                let text_match = ocr
+                    .as_mut()
+                    .zip(find_text)
+                    .map(|(engine, query)| engine.contains(rgb, w, h, query))
                     .transpose()?;
                 for (&time, indices) in matches {
-                    let mut value = metadata(&frame, input, time, reference.as_ref(), &options)?;
+                    let mut value = metadata(&frame, input, time, reference.as_deref(), &options)?;
                     if let Some(found) = text_match {
                         value["text_match"] = json!(found);
                     }

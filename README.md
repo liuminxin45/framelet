@@ -46,7 +46,7 @@ Static acceptance can use **1 FPS**. Use **10–15 FPS** only for explicitly siz
 
 ## Measured review performance
 
-v0.4.1 removes repeated segment checks, skips unused RGB conversions and builds candidate previews in one analysis pass. No runtime dependencies were added.
+Historical v0.4.1 benchmark comparison below (no runtime dependencies added through v0.5.2): v0.4.1 removed repeated segment checks, skipped unused RGB conversions and built candidate previews in one analysis pass.
 
 | Local MCP workload | v0.4.0 | v0.4.1 | Time saved |
 | --- | ---: | ---: | ---: |

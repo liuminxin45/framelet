@@ -95,7 +95,7 @@ impl Finalizer {
                 Err(mpsc::TryRecvError::Empty) if !wait => return Ok(Some(self)),
                 Err(mpsc::TryRecvError::Empty) => {
                     ensure!(
-                        began.elapsed() < Duration::from_secs(15),
+                        began.elapsed() < crate::worker::SERIES_FINALIZE_TIMEOUT,
                         "segment finalization timeout; durable checkpoints preserved"
                     );
                     notify(control);
@@ -207,7 +207,9 @@ pub fn run_local(plan: &Plan, c: &Control, mut notify: impl FnMut(&Control)) -> 
     let mut start_cs = 0u64;
     let mut writer = Some(new_writer(root, &index, number, w, h)?);
     let mut finalizer: Option<Finalizer> = None;
-    let mut previous: Option<Vec<u8>> = None;
+    let mut previous: Option<(Vec<u8>, u64)> = None;
+    let mut scaled = Vec::new();
+    let mut horiz = Vec::new();
     let mut active = Duration::ZERO;
     let mut tick = Instant::now();
     let started = tick;
@@ -254,18 +256,66 @@ pub fn run_local(plan: &Plan, c: &Control, mut notify: impl FnMut(&Control)) -> 
             let current = writer.as_mut().context("missing active segment")?;
             let boundary = start_cs + a.segment_seconds as u64 * 100;
             let checkpoint_due = last_checkpoint.elapsed() >= Duration::from_secs(5);
-            if previous.is_some() && (stop || paused || active >= next || global_cs >= boundary) {
+            if !paused && !stop && global_cs < boundary && (active >= next || was_paused) {
                 let target = global_cs.min(boundary).saturating_sub(start_cs);
-                let delay = target.saturating_sub(current.duration_cs);
-                if delay > 0 {
-                    current.push(
-                        previous.take().context("pending frame disappeared")?,
-                        delay.min(30000) as u16,
-                    )?;
-                    recorder.pushed(
+                let delay = target.saturating_sub(current.duration_cs).min(30000);
+                let at = recorder.begin();
+                current.observe_lateness(active.saturating_sub(next), period);
+                let mut rgb = current.capture(&grab)?;
+                recorder.captured(at);
+                let new_at = recorder.capture_us_of_last_pending().unwrap_or(at.0);
+                let transform = Instant::now();
+                let used_scaled = crate::recording::transform_into(
+                    &mut rgb,
+                    &mut scaled,
+                    &mut horiz,
+                    region,
+                    w,
+                    h,
+                    &a.masks,
+                );
+                let next_frame = if used_scaled {
+                    scaled.clone()
+                } else {
+                    rgb
+                };
+                current.observe_transform(transform.elapsed());
+                if delay > 0
+                    && let Some((prev_rgb, _)) = previous.take()
+                {
+                    current.push(prev_rgb, delay as u16)?;
+                    recorder.pushed_with_end(
                         (current.duration_cs - delay) * 10000,
                         current.duration_cs * 10000,
                         current.frames,
+                        new_at,
+                    );
+                }
+                if previous.is_none() {
+                    previous = Some((next_frame, new_at));
+                }
+                c.samples.fetch_add(1, Ordering::Relaxed);
+                next = if was_paused {
+                    active + period
+                } else {
+                    next + period
+                };
+                if next <= active {
+                    next = active + period;
+                }
+            } else if previous.is_some() && (stop || paused || global_cs >= boundary) {
+                let target = global_cs.min(boundary).saturating_sub(start_cs);
+                let delay = target.saturating_sub(current.duration_cs).min(30000);
+                if delay > 0 {
+                    let (prev_rgb, prev_at) = previous.take().context("pending frame disappeared")?;
+                    let hold_end = recorder.now_us().max(prev_at + 1);
+                    recorder.advance_floor(hold_end);
+                    current.push(prev_rgb, delay as u16)?;
+                    recorder.pushed_with_end(
+                        (current.duration_cs - delay) * 10000,
+                        current.duration_cs * 10000,
+                        current.frames,
+                        hold_end,
                     );
                 }
             }
@@ -291,7 +341,7 @@ pub fn run_local(plan: &Plan, c: &Control, mut notify: impl FnMut(&Control)) -> 
             let budget = used + reserve * 2 + recorder.metadata_reserve() * 2
                 >= a.total_mib * 1024 * 1024
                 || free <= 1_073_741_824 + reserve;
-            let bytes = current.partial_path().metadata()?.len();
+            let bytes = current.estimated_bytes();
             let capacity = bytes + reserve >= a.max_mib * 1024 * 1024
                 || (current.frames + 2) * u64::from(w) * u64::from(h) > 1_600_000_000
                 || recorder.pressure();
@@ -346,25 +396,6 @@ pub fn run_local(plan: &Plan, c: &Control, mut notify: impl FnMut(&Control)) -> 
                     ending = "disk_budget".into()
                 }
                 break;
-            }
-            if !paused && previous.is_none() && (active >= next || was_paused) {
-                let at = recorder.begin();
-                let current = writer.as_mut().context("writer missing during capture")?;
-                current.observe_lateness(active.saturating_sub(next), period);
-                let rgb = current.capture(&grab)?;
-                recorder.captured(at);
-                let transform = Instant::now();
-                previous = Some(crate::recording::transform(rgb, region, w, h, &a.masks));
-                current.observe_transform(transform.elapsed());
-                c.samples.fetch_add(1, Ordering::Relaxed);
-                next = if was_paused {
-                    active + period
-                } else {
-                    next + period
-                };
-                if next <= active {
-                    next = active + period;
-                }
             }
             c.phase.store(if paused { 2 } else { 1 }, Ordering::Relaxed);
             if let Ok(mut progress) = c.series.lock() {

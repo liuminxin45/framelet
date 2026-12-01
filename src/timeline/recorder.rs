@@ -248,6 +248,7 @@ pub struct Recorder {
     tid: u32,
     pub data: Data,
     pending: VecDeque<Sample>,
+    last_floor_us: u64,
 }
 impl Recorder {
     pub fn process_markers(&mut self, control: &crate::recording::Control) -> anyhow::Result<()> {
@@ -403,7 +404,17 @@ impl Recorder {
             tid,
             data,
             pending: VecDeque::new(),
+            last_floor_us: 0,
         })
+    }
+    pub fn now_us(&self) -> u64 {
+        self.shared.start.elapsed().as_micros() as u64
+    }
+    pub fn capture_us_of_last_pending(&self) -> Option<u64> {
+        self.pending.back().map(|s| s.capture_us)
+    }
+    pub fn advance_floor(&mut self, floor_us: u64) {
+        self.last_floor_us = self.last_floor_us.max(floor_us);
     }
     pub fn begin(&self) -> (u64, u64, u64) {
         (
@@ -421,13 +432,16 @@ impl Recorder {
                 None
             }
         };
+        let capture_us = at.0.max(self.last_floor_us);
+        let capture_end_us = self.now_us().max(capture_us);
+        self.last_floor_us = capture_us + 1;
         self.pending.push_back(Sample {
             id: Some(at.2),
             seq: (self.data.samples.len() + self.pending.len()) as u64,
             utc_us: at.1,
-            capture_us: at.0,
-            capture_end_us: self.shared.start.elapsed().as_micros() as u64,
-            coverage_start_us: at.0,
+            capture_us,
+            capture_end_us,
+            coverage_start_us: capture_us,
             hold_end_us: 0,
             media_start_us: 0,
             media_end_us: 0,
@@ -436,11 +450,15 @@ impl Recorder {
         });
     }
     pub fn pushed(&mut self, start: u64, end: u64, frame: u64) {
+        self.pushed_with_end(start, end, frame, self.now_us());
+    }
+    pub fn pushed_with_end(&mut self, start: u64, end: u64, frame: u64, hold_end_us: u64) {
         if let Some(mut s) = self.pending.pop_front() {
             s.media_start_us = start;
             s.media_end_us = end;
             s.gif_frame = frame;
-            s.hold_end_us = self.shared.start.elapsed().as_micros() as u64;
+            s.hold_end_us = hold_end_us.max(s.coverage_start_us + 1);
+            self.last_floor_us = self.last_floor_us.max(s.hold_end_us);
             if self.data.samples.len() < MAX_SAMPLES {
                 self.data.samples.push(s);
             } else if !self

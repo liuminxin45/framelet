@@ -71,3 +71,24 @@ fn json_preserves_project_settings_and_other_servers() {
     fs::remove_file(path).unwrap();
     fs::remove_dir(root).unwrap();
 }
+#[test]
+fn json_preserves_key_order_and_utf8_bom() {
+    let root = root();
+    let path = root.join("ordered.json");
+    let raw = b"\xef\xbb\xbf{\n  \"z_first\": 1,\n  \"a_second\": 2,\n  \"mcpServers\": {\n    \"z_other\": {\n      \"command\": \"other\"\n    }\n  }\n}\n";
+    fs::write(&path, raw).unwrap();
+    let entry = json!({"command":"framelet.exe","args":["mcp"]});
+    let cfg = config::Config::load(&path, Client::ClaudeCode).unwrap();
+    let installed = cfg.render(Some(&entry)).unwrap();
+    assert!(installed.starts_with(b"\xef\xbb\xbf"));
+    let installed_text = std::str::from_utf8(&installed[3..]).unwrap();
+    let z_pos = installed_text.find("\"z_first\"").unwrap();
+    let a_pos = installed_text.find("\"a_second\"").unwrap();
+    assert!(z_pos < a_pos);
+    fs::write(&path, &installed).unwrap();
+    let cfg = config::Config::load(&path, Client::ClaudeCode).unwrap();
+    let uninstalled = cfg.render(None).unwrap();
+    assert_eq!(uninstalled, raw);
+    fs::remove_file(path).unwrap();
+    fs::remove_dir(root).unwrap();
+}

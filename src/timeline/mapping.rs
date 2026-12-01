@@ -9,6 +9,35 @@ pub fn transform_coordinates(
     let original = data.region;
     let width = data.width;
     let height = data.height;
+    let phys_crop = if let Some(r) = crop {
+        anyhow::ensure!(
+            r.x >= 0
+                && r.y >= 0
+                && r.width > 0
+                && r.height > 0
+                && u64::from(r.x as u32) + u64::from(r.width) <= u64::from(width)
+                && u64::from(r.y as u32) + u64::from(r.height) <= u64::from(height),
+            "crop must fit inside the source GIF"
+        );
+        let cx0 = u64::from(r.x as u32) * u64::from(original.width) / u64::from(width);
+        let cy0 = u64::from(r.y as u32) * u64::from(original.height) / u64::from(height);
+        let cx1 = ((u64::from(r.x as u32) + u64::from(r.width)) * u64::from(original.width))
+            .div_ceil(u64::from(width))
+            .min(u64::from(original.width));
+        let cy1 = ((u64::from(r.y as u32) + u64::from(r.height)) * u64::from(original.height))
+            .div_ceil(u64::from(height))
+            .min(u64::from(original.height));
+        let cw = cx1.saturating_sub(cx0).max(1) as u32;
+        let ch = cy1.saturating_sub(cy0).max(1) as u32;
+        Some(crate::capture::Region {
+            x: cx0 as i32,
+            y: cy0 as i32,
+            width: cw,
+            height: ch,
+        })
+    } else {
+        None
+    };
     let map = |point: Option<[i32; 2]>| -> Option<[i32; 2]> {
         let [x, y] = point?;
         let gx = x as u64 * width as u64 / original.width as u64;
@@ -21,7 +50,7 @@ pub fn transform_coordinates(
         }) {
             return None;
         }
-        if let Some(r) = crop {
+        if let (Some(r), Some(pr)) = (crop, phys_crop) {
             if gx < r.x as u64
                 || gx >= r.x as u64 + r.width as u64
                 || gy < r.y as u64
@@ -29,7 +58,12 @@ pub fn transform_coordinates(
             {
                 return None;
             }
-            return Some([x - r.x, y - r.y]);
+            let nx = x - pr.x;
+            let ny = y - pr.y;
+            if nx < 0 || ny < 0 || (nx as u32) >= pr.width || (ny as u32) >= pr.height {
+                return None;
+            }
+            return Some([nx, ny]);
         }
         Some([x, y])
     };
@@ -50,19 +84,19 @@ pub fn transform_coordinates(
                 .into(),
         );
     }
-    if let Some(r) = crop {
+    if let (Some(r), Some(pr)) = (crop, phys_crop) {
         data.region.x = data
             .region
             .x
-            .checked_add(r.x)
+            .checked_add(pr.x)
             .ok_or_else(|| anyhow::anyhow!("crop coordinate overflow"))?;
         data.region.y = data
             .region
             .y
-            .checked_add(r.y)
+            .checked_add(pr.y)
             .ok_or_else(|| anyhow::anyhow!("crop coordinate overflow"))?;
-        data.region.width = r.width;
-        data.region.height = r.height;
+        data.region.width = pr.width;
+        data.region.height = pr.height;
         data.width = r.width;
         data.height = r.height;
     }

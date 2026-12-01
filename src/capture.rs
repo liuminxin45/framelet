@@ -1,18 +1,40 @@
 use anyhow::{Context, Result, bail, ensure};
 use serde::{Deserialize, Serialize};
 use std::{
+    cell::Cell,
     mem::size_of,
     ptr::{null, null_mut},
+    sync::atomic::{AtomicU8, Ordering},
 };
 use windows_sys::Win32::{
     Foundation::*,
-    Graphics::Gdi::*,
+    Graphics::{
+        Dwm::{DWMWA_EXTENDED_FRAME_BOUNDS, DwmGetWindowAttribute},
+        Gdi::*,
+    },
     UI::{HiDpi::*, WindowsAndMessaging::*},
 };
 
+static DPI_AWARENESS: AtomicU8 = AtomicU8::new(0);
+
 pub fn init_dpi() {
     unsafe {
-        SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+        if SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) != 0 {
+            DPI_AWARENESS.store(2, Ordering::Relaxed);
+        } else if GetLastError() == ERROR_ACCESS_DENIED {
+            DPI_AWARENESS.store(3, Ordering::Relaxed);
+        } else if SetProcessDpiAwareness(PROCESS_PER_MONITOR_DPI_AWARE) == 0 {
+            DPI_AWARENESS.store(1, Ordering::Relaxed);
+        }
+    }
+}
+
+pub fn dpi_awareness() -> &'static str {
+    match DPI_AWARENESS.load(Ordering::Relaxed) {
+        2 => "per_monitor_v2",
+        3 => "manifest_or_existing",
+        1 => "per_monitor_v1",
+        _ => "unaware_or_failed",
     }
 }
 
@@ -54,6 +76,23 @@ pub fn desktop() -> Region {
         }
     }
 }
+unsafe fn window_rect(hwnd: HWND) -> Option<RECT> {
+    let mut bounds: RECT = unsafe { std::mem::zeroed() };
+    let dwm_ok = unsafe {
+        DwmGetWindowAttribute(
+            hwnd,
+            DWMWA_EXTENDED_FRAME_BOUNDS as u32,
+            (&mut bounds as *mut RECT).cast(),
+            size_of::<RECT>() as u32,
+        ) >= 0
+    };
+    if dwm_ok || unsafe { GetWindowRect(hwnd, &mut bounds) } != 0 {
+        Some(bounds)
+    } else {
+        None
+    }
+}
+
 /// Resolve a visible window once to a fixed desktop rectangle, not a window surface.
 pub fn resolve_window(region: &mut Option<Region>, handle: Option<u64>) -> Result<()> {
     let Some(handle) = handle else {
@@ -69,11 +108,7 @@ pub fn resolve_window(region: &mut Option<Region>, handle: Option<u64>) -> Resul
                 && IsIconic(hwnd) == 0,
             "window is invalid, hidden or minimized"
         );
-        let mut bounds: RECT = std::mem::zeroed();
-        ensure!(
-            GetWindowRect(hwnd, &mut bounds) != 0,
-            "cannot read window rectangle"
-        );
+        let bounds = window_rect(hwnd).context("cannot read window rectangle")?;
         let w = i64::from(bounds.right) - i64::from(bounds.left);
         let h = i64::from(bounds.bottom) - i64::from(bounds.top);
         ensure!(
@@ -119,6 +154,7 @@ pub struct Grabber {
     bits: *mut u8,
     pub region: Region,
     cursor: bool,
+    cursor_cache: Cell<(isize, i32, i32)>,
 }
 impl Grabber {
     pub fn new(region: Region, cursor: bool) -> Result<Self> {
@@ -166,6 +202,7 @@ impl Grabber {
                 bits: bits.cast(),
                 region,
                 cursor,
+                cursor_cache: Cell::new((0, 0, 0)),
             })
         }
     }
@@ -196,12 +233,31 @@ impl Grabber {
                 let mut ci: CURSORINFO = std::mem::zeroed();
                 ci.cbSize = size_of::<CURSORINFO>() as u32;
                 if GetCursorInfo(&mut ci) != 0 && ci.flags == CURSOR_SHOWING {
-                    let mut ii: ICONINFO = std::mem::zeroed();
-                    if GetIconInfo(ci.hCursor, &mut ii) != 0 {
+                    let handle = ci.hCursor as isize;
+                    let cached = self.cursor_cache.get();
+                    let hotspot = if handle == cached.0 {
+                        Some((cached.1, cached.2))
+                    } else {
+                        let mut ii: ICONINFO = std::mem::zeroed();
+                        if GetIconInfo(ci.hCursor, &mut ii) != 0 {
+                            if !ii.hbmMask.is_null() {
+                                DeleteObject(ii.hbmMask);
+                            }
+                            if !ii.hbmColor.is_null() {
+                                DeleteObject(ii.hbmColor);
+                            }
+                            let spot = (ii.xHotspot as i32, ii.yHotspot as i32);
+                            self.cursor_cache.set((handle, spot.0, spot.1));
+                            Some(spot)
+                        } else {
+                            None
+                        }
+                    };
+                    if let Some((hx, hy)) = hotspot {
                         DrawIconEx(
                             self.memory,
-                            ci.ptScreenPos.x - r.x - ii.xHotspot as i32,
-                            ci.ptScreenPos.y - r.y - ii.yHotspot as i32,
+                            ci.ptScreenPos.x - r.x - hx,
+                            ci.ptScreenPos.y - r.y - hy,
                             ci.hCursor,
                             0,
                             0,
@@ -209,22 +265,17 @@ impl Grabber {
                             null_mut(),
                             DI_NORMAL,
                         );
-                        if !ii.hbmMask.is_null() {
-                            DeleteObject(ii.hbmMask);
-                        }
-                        if !ii.hbmColor.is_null() {
-                            DeleteObject(ii.hbmColor);
-                        }
                     }
                 }
             }
             ensure!(GdiFlush() != 0, "GdiFlush failed before pixel read");
             let src =
                 std::slice::from_raw_parts(self.bits, r.width as usize * r.height as usize * 4);
-            rgb.clear();
-            rgb.reserve(src.len() / 4 * 3);
-            for p in src.as_chunks::<4>().0 {
-                rgb.extend_from_slice(&[p[2], p[1], p[0]]);
+            rgb.resize(src.len() / 4 * 3, 0);
+            for (dst, p) in rgb.as_chunks_mut::<3>().0.iter_mut().zip(src.as_chunks::<4>().0) {
+                dst[0] = p[2];
+                dst[1] = p[1];
+                dst[2] = p[0];
             }
             Ok(())
         }
@@ -246,6 +297,8 @@ pub struct MonitorInfo {
     pub name: String,
     pub region: Region,
     pub primary: bool,
+    pub dpi: u32,
+    pub scale: f64,
 }
 pub fn monitors() -> Vec<MonitorInfo> {
     unsafe extern "system" fn cb(m: HMONITOR, _: HDC, _: *mut RECT, data: LPARAM) -> i32 {
@@ -254,6 +307,14 @@ pub fn monitors() -> Vec<MonitorInfo> {
             info.monitorInfo.cbSize = size_of::<MONITORINFOEXW>() as u32;
             if GetMonitorInfoW(m, (&mut info as *mut MONITORINFOEXW).cast()) != 0 {
                 let r = info.monitorInfo.rcMonitor;
+                let (mut dpi_x, mut dpi_y) = (96u32, 96u32);
+                let dpi = if GetDpiForMonitor(m, MDT_EFFECTIVE_DPI, &mut dpi_x, &mut dpi_y) == 0
+                    && dpi_x > 0
+                {
+                    dpi_x
+                } else {
+                    96
+                };
                 let out = &mut *(data as *mut Vec<MonitorInfo>);
                 out.push(MonitorInfo {
                     name: String::from_utf16_lossy(&info.szDevice)
@@ -266,6 +327,8 @@ pub fn monitors() -> Vec<MonitorInfo> {
                         height: (r.bottom - r.top) as u32,
                     },
                     primary: info.monitorInfo.dwFlags & 1 != 0,
+                    dpi,
+                    scale: f64::from(dpi) / 96.0,
                 });
             }
             1
@@ -291,8 +354,11 @@ pub fn windows() -> Vec<WindowInfo> {
             }
             let mut title = [0u16; 1024];
             let n = GetWindowTextW(w, title.as_mut_ptr(), 1024);
-            let mut r: RECT = std::mem::zeroed();
-            if n > 0 && GetWindowRect(w, &mut r) != 0 && r.right > r.left && r.bottom > r.top {
+            if n > 0
+                && let Some(r) = window_rect(w)
+                && r.right > r.left
+                && r.bottom > r.top
+            {
                 (&mut *(data as *mut Vec<WindowInfo>)).push(WindowInfo {
                     handle: w as u64,
                     title: String::from_utf16_lossy(&title[..n as usize]),

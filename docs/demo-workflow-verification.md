@@ -1,6 +1,6 @@
 # Demo workflow acceptance / 演示工作流验收
 
-Local development candidate **v0.5.0-dev**. This is source delivery and a local installation; published v0.4.1 assets are unchanged.
+Verification baseline for development candidate **v0.5.0-dev** (contract updated in **v0.5.2**). Published v0.4.1 assets remain historical and unchanged.
 
 - EXE SHA-256: `af14d76664da2b823363d4ba065ae30b141eb88c3769288c089182cc4cd1d421` (3,966,976 bytes, approximately 3.8 MiB).
 - Rustfmt, warning-free Clippy, 36 Rust unit tests, pinned actionlint and Skill validation pass.

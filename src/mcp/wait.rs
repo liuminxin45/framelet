@@ -82,22 +82,47 @@ impl Waits {
     }
     pub fn poll(&mut self, sessions: &mut crate::sessions::Sessions) -> Vec<(Value, Value)> {
         let mut done = Vec::new();
-        self.items.retain(|_,w|{
-            let value=if w.cancel.load(Ordering::Relaxed){Some(super::analysis::failure(&anyhow::anyhow!("recording wait cancelled; recording state unchanged")))}else{
-                match sessions.status(&w.args.session_id) {
-                    Err(e)=>Some(super::analysis::failure(&e)),
-                    Ok(mut status)=>{
-                        let terminal=status["terminal"].as_bool()==Some(true);
-                        let ready=status["ready"].as_bool()==Some(true);
-                        let timed_out=w.began.elapsed()>=Duration::from_millis(w.args.timeout_ms);
-                        if terminal||matches!(w.args.until,Until::Ready)&&ready||timed_out {
-                            status["wait_timed_out"]=json!(timed_out&&!terminal&&!(matches!(w.args.until,Until::Ready)&&ready));
-                            Some(json!({"content":[{"type":"text","text":super::summary::text("framelet_wait_recording", &status)}],"structuredContent":{"ok":true,"result":status},"isError":false}))
-                        }else{None}
+        self.items.retain(|_, w| {
+            let value = if w.cancel.load(Ordering::Relaxed) {
+                Some(super::analysis::failure(&anyhow::anyhow!(
+                    "recording wait cancelled; recording state unchanged"
+                )))
+            } else {
+                match sessions.wait_check(&w.args.session_id) {
+                    Err(e) => Some(super::analysis::failure(&e)),
+                    Ok((terminal, ready)) => {
+                        let timed_out =
+                            w.began.elapsed() >= Duration::from_millis(w.args.timeout_ms);
+                        let ready_hit = matches!(w.args.until, Until::Ready) && ready;
+                        if terminal || ready_hit || timed_out {
+                            match sessions.status(&w.args.session_id) {
+                                Err(e) => Some(super::analysis::failure(&e)),
+                                Ok(mut status) => {
+                                    let is_terminal = status["terminal"].as_bool() == Some(true);
+                                    let is_ready = status["ready"].as_bool() == Some(true);
+                                    let done_ready =
+                                        matches!(w.args.until, Until::Ready) && is_ready;
+                                    status["wait_timed_out"] =
+                                        json!(timed_out && !is_terminal && !done_ready);
+                                    Some(json!({
+                                        "content": [{"type": "text", "text": super::summary::text("framelet_wait_recording", &status)}],
+                                        "structuredContent": {"ok": true, "result": status},
+                                        "isError": false
+                                    }))
+                                }
+                            }
+                        } else {
+                            None
+                        }
                     }
                 }
             };
-            if let Some(value)=value {done.push((w.id.clone(),value));false}else{true}
+            if let Some(value) = value {
+                done.push((w.id.clone(), value));
+                false
+            } else {
+                true
+            }
         });
         done
     }

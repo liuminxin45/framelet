@@ -62,11 +62,17 @@ impl Drop for Job {
         }
     }
 }
+pub const SINGLE_STOP_TIMEOUT: Duration = Duration::from_secs(15);
+pub const SERIES_FINALIZE_TIMEOUT: Duration = Duration::from_secs(15);
+pub const SERIES_STOP_TIMEOUT: Duration = Duration::from_secs(35);
+pub const STOP_HEARTBEAT_TIMEOUT: Duration = Duration::from_secs(15);
+
 pub fn supervise(a: &RecordArgs, c: &Control, external_stop: impl Fn() -> bool) -> Result<Stats> {
     crate::recording::validate(a)?;
     let value = supervise_value(
         json!({"request":a,"paused":c.paused.load(Ordering::Relaxed)}),
         a.duration + a.delay + 35.0,
+        SINGLE_STOP_TIMEOUT,
         a.events,
         c,
         external_stop,
@@ -80,7 +86,8 @@ pub fn supervise_series(
 ) -> Result<Value> {
     supervise_value(
         json!({"series":plan,"paused":c.paused.load(Ordering::Relaxed)}),
-        plan.index.request.max_wall_seconds as f64 + plan.index.request.delay + 35.0,
+        plan.index.request.max_wall_seconds as f64 + plan.index.request.delay + 45.0,
+        SERIES_STOP_TIMEOUT,
         plan.index.request.events,
         c,
         external_stop,
@@ -89,6 +96,7 @@ pub fn supervise_series(
 fn supervise_value(
     request: Value,
     deadline: f64,
+    stop_timeout: Duration,
     events: bool,
     c: &Control,
     external_stop: impl Fn() -> bool,
@@ -206,7 +214,9 @@ fn supervise_value(
                 "worker wall-clock deadline exceeded"
             );
             ensure!(
-                stopping_since.is_none_or(|t: Instant| t.elapsed() < Duration::from_secs(15)),
+                stopping_since.is_none_or(|t: Instant| {
+                    t.elapsed() < stop_timeout && last.elapsed() < STOP_HEARTBEAT_TIMEOUT
+                }),
                 "worker stop timeout; recording worker terminated"
             );
             match rx.recv_timeout(Duration::from_millis(10)) {
@@ -383,16 +393,25 @@ pub fn child_main() -> Result<()> {
         })?;
     let mut last = Instant::now() - Duration::from_secs(1);
     let mut ready_reported = false;
+    let mut last_marker_version = 0u64;
     let mut notify = |c: &Control| {
         let ready = c.phase.load(Ordering::Relaxed) == 1 && c.samples.load(Ordering::Relaxed) > 0;
         if last.elapsed() >= Duration::from_millis(100) || (ready && !ready_reported) {
             ready_reported |= ready;
             last = Instant::now();
-            let _ = writeln!(
-                std::io::stdout().lock(),
-                "{}",
-                json!({"marker_receipts":c.markers.lock().map(|l|l.snapshot()).unwrap_or_else(|_|json!([])),"phase":c.phase.load(Ordering::Relaxed),"samples":c.samples.load(Ordering::Relaxed),"recorded_ms":c.elapsed_ms.load(Ordering::Relaxed),"series":c.series.lock().ok().and_then(|v|v.clone())})
-            );
+            let mut payload = json!({
+                "phase": c.phase.load(Ordering::Relaxed),
+                "samples": c.samples.load(Ordering::Relaxed),
+                "recorded_ms": c.elapsed_ms.load(Ordering::Relaxed),
+                "series": c.series.lock().ok().and_then(|v| v.clone()),
+            });
+            if let Ok(ledger) = c.markers.lock()
+                && ledger.version() != last_marker_version
+            {
+                last_marker_version = ledger.version();
+                payload["marker_receipts"] = ledger.snapshot();
+            }
+            let _ = writeln!(std::io::stdout().lock(), "{payload}");
         }
     };
     let result = crate::runtime::guard("worker.capture", || {
@@ -426,4 +445,14 @@ pub fn child_main() -> Result<()> {
         .unwrap_or_else(|_| json!([]));
     writeln!(std::io::stdout().lock(), "{response}")?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn series_stop_timeout_covers_two_segment_finalizers() {
+        assert!(SERIES_STOP_TIMEOUT >= SERIES_FINALIZE_TIMEOUT * 2);
+        assert!(STOP_HEARTBEAT_TIMEOUT <= SINGLE_STOP_TIMEOUT);
+    }
 }

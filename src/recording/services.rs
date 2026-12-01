@@ -16,7 +16,7 @@ pub fn doctor() -> Value {
         false,
     )
     .and_then(|g| g.rgb());
-    json!({"ok":probe.is_ok(),"version":env!("CARGO_PKG_VERSION"),"platform":"windows-x64","backend":"GDI BitBlt + DIB","desktop":d,"capture_probe":probe.is_ok(),"error":probe.err().map(|e|e.to_string()),"formats":["gif","png"],"network_required":false,"audio":false})
+    json!({"ok":probe.is_ok(),"version":env!("CARGO_PKG_VERSION"),"platform":"windows-x64","backend":"GDI BitBlt + DIB","dpi_awareness":capture::dpi_awareness(),"desktop":d,"capture_probe":probe.is_ok(),"error":probe.err().map(|e|e.to_string()),"formats":["gif","png"],"network_required":false,"audio":false})
 }
 pub fn shot(region: Option<Region>, path: &std::path::Path, cursor: bool) -> Result<Value> {
     let r = region.unwrap_or_else(capture::desktop);

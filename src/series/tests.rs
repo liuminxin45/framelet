@@ -437,3 +437,28 @@ fn recovery_preserves_foreign_outputs_and_refuses_conflicting_sidecars() {
     assert_eq!(super::recover(&group).unwrap()["recovered_parts"], 1);
     assert_eq!(std::fs::read(&target).unwrap(), b"foreign output");
 }
+
+#[test]
+fn corrupt_segment_and_unreadable_group_do_not_block_recovery_or_creation() {
+    let (_root, group, c, _source) = recovery_fixture();
+    let cp = group
+        .join(".work")
+        .join(&c.target)
+        .with_extension("checkpoint.json");
+    crate::storage::replace_json(&cp, &c).unwrap();
+    std::fs::write(
+        group.join(c.target.replace(".gif", ".segment.json")),
+        b"{not valid json",
+    )
+    .unwrap();
+    let recovered = super::recover(&group).unwrap();
+    assert_eq!(recovered["recovered_parts"], 1);
+    assert!(!recovered["errors"].as_array().unwrap().is_empty());
+
+    let parent = Root::new();
+    let broken_group = parent.0.join("corrupt.framelet");
+    std::fs::create_dir(&broken_group).unwrap();
+    let mut a = args(&parent.0);
+    a.request_id = Some("req-after-corrupt".into());
+    assert!(store::create(&a).is_ok());
+}

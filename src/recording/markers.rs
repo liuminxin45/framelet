@@ -51,8 +51,12 @@ pub struct Receipt {
 pub struct Ledger {
     entries: Vec<Receipt>,
     open: bool,
+    version: u64,
 }
 impl Ledger {
+    pub fn version(&self) -> u64 {
+        self.version
+    }
     pub fn existing(&self, request: &Request) -> Result<Option<Value>> {
         if let Some(old) = self
             .entries
@@ -108,6 +112,7 @@ impl Ledger {
         };
         let value = serde_json::to_value(&entry)?;
         self.entries.push(entry);
+        self.version += 1;
         Ok(value)
     }
     pub fn drain(&mut self) -> Vec<Request> {
@@ -122,6 +127,7 @@ impl Ledger {
     }
     pub fn finish(&mut self, request: &Request, result: Result<(u64, u64, u64)>) {
         if let Some(entry) = self.entries.iter_mut().find(|e| e.request == *request) {
+            self.version += 1;
             match result {
                 Ok((id, utc, mono)) => {
                     entry.state = "recorded".into();
@@ -167,11 +173,16 @@ impl Ledger {
         Ok(())
     }
     pub fn terminal(&mut self, reason: &str) {
+        let mut changed = false;
         for e in &mut self.entries {
             if e.state == "queued" || e.state == "forwarded" {
                 e.state = "unconfirmed".into();
                 e.error = Some(reason.chars().take(256).collect());
+                changed = true;
             }
+        }
+        if changed {
+            self.version += 1;
         }
     }
     pub fn snapshot(&self) -> Value {

@@ -3,17 +3,22 @@ use super::Client;
 use anyhow::{Context, Result, ensure};
 use serde_json::Value;
 use std::path::Path;
+pub(super) const CONFIG_LIMIT: u64 = 32 * 1024 * 1024;
 pub enum Document {
     Toml(toml_edit::DocumentMut),
     Json(Value),
 }
 pub struct Config {
     pub before: Option<Vec<u8>>,
+    bom: bool,
     document: Document,
 }
 impl Config {
     pub fn load(path: &Path, client: Client) -> Result<Self> {
-        let before = super::read_optional(path, 8 * 1024 * 1024)?;
+        let before = super::read_optional(path, CONFIG_LIMIT)?;
+        let bom = before
+            .as_deref()
+            .is_some_and(|b| b.starts_with(b"\xef\xbb\xbf"));
         let text =
             std::str::from_utf8(before.as_deref().unwrap_or(b""))?.trim_start_matches('\u{feff}');
         let document = if client == Client::Codex {
@@ -30,7 +35,11 @@ impl Config {
             ensure!(value.is_object(), "client config must be an object");
             Document::Json(value)
         };
-        let out = Self { before, document };
+        let out = Self {
+            before,
+            bom,
+            document,
+        };
         out.entry()?;
         Ok(out)
     }
@@ -67,7 +76,7 @@ impl Config {
         }
     }
     pub fn render(mut self, entry: Option<&Value>) -> Result<Vec<u8>> {
-        Ok(match &mut self.document {
+        let mut out = match &mut self.document {
             Document::Toml(doc) => {
                 if let Some(entry) = entry {
                     let mut replacement =
@@ -109,6 +118,13 @@ impl Config {
                 bytes.push(b'\n');
                 bytes
             }
-        })
+        };
+        if self.bom {
+            let mut prefixed = Vec::with_capacity(3 + out.len());
+            prefixed.extend_from_slice(b"\xef\xbb\xbf");
+            prefixed.extend_from_slice(&out);
+            out = prefixed;
+        }
+        Ok(out)
     }
 }

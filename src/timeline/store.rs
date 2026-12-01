@@ -30,7 +30,14 @@ pub fn publish(gif: &Path, data: &Data) -> Result<PathBuf> {
     Ok(target)
 }
 pub fn load(gif: &Path) -> Result<Option<Data>> {
-    crate::transaction::verify(gif)?;
+    load_with_digests(gif, None, None)
+}
+pub(crate) fn load_with_digests(
+    gif: &Path,
+    gif_sha: Option<&str>,
+    timeline_sha: Option<&str>,
+) -> Result<Option<Data>> {
+    crate::transaction::verify_with_digests(gif, gif_sha, timeline_sha)?;
     let _gif_lease = crate::file_guard::Lease::input(gif)?;
     let p = path(gif);
     if !p.try_exists()? {
@@ -74,7 +81,8 @@ pub fn load(gif: &Path) -> Result<Option<Data>> {
                     && e.gif_frame.is_none_or(|f| f < d.frames)),
         "invalid timeline events/order"
     );
-    let (info, intervals) = crate::encode::inventory(gif)?;
+    let inv = crate::encode::inventory(gif)?;
+    let (info, intervals) = (&inv.0, &inv.1);
     ensure!(
         info["bytes"].as_u64() == Some(d.gif_bytes)
             && info["duration_ms"].as_u64() == Some(d.duration_ms)
@@ -131,10 +139,11 @@ pub fn load(gif: &Path) -> Result<Option<Data>> {
         "event frame/coordinate mapping mismatch"
     );
     if let Some(expected) = &d.gif_sha256 {
-        ensure!(
-            expected == &crate::identity::sha256(gif)?,
-            "GIF content SHA-256 mismatch"
-        );
+        let actual = match gif_sha {
+            Some(s) => s.to_owned(),
+            None => crate::identity::sha256(gif)?,
+        };
+        ensure!(expected == &actual, "GIF content SHA-256 mismatch");
     }
     {
         let hex = |s: &str, len: usize| s.len() == len && s.bytes().all(|b| b.is_ascii_hexdigit());

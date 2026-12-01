@@ -1,11 +1,11 @@
 use super::{
     model::*,
-    store::{load, path},
+    store::{load_with_digests, path},
 };
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use std::path::Path;
+use std::{path::Path, sync::Arc};
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
 #[derive(Clone, Copy, Default, Deserialize, Serialize, clap::ValueEnum, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
@@ -45,11 +45,67 @@ impl Default for Options {
         }
     }
 }
-struct Snapshot {
-    revision: String,
-    data: Data,
+pub(crate) struct Snapshot {
+    pub(crate) revision: String,
+    pub(crate) data: Data,
     by_id: std::collections::HashMap<u64, usize>,
     dwells: Vec<Value>,
+}
+pub(crate) fn load_snapshot(gif: &Path) -> Result<Option<Arc<Snapshot>>> {
+    let timeline_path = path(gif);
+    if !timeline_path.try_exists()? {
+        crate::transaction::verify(gif)?;
+        return Ok(None);
+    }
+    let snapshot = crate::review_cache::get_with_stamp(
+        gif,
+        &[
+            gif.to_path_buf(),
+            timeline_path,
+            crate::transaction::manifest(gif),
+        ],
+        "timeline",
+        |stamp| {
+            let gif_sha = stamp.first().and_then(|s| s.as_deref());
+            let tl_sha = stamp.get(1).and_then(|s| s.as_deref());
+            let data = load_with_digests(gif, gif_sha, tl_sha)?.context(
+                "no adjacent timeline; input history cannot be reconstructed from pixels",
+            )?;
+            let by_id = data
+                .events
+                .iter()
+                .enumerate()
+                .filter_map(|(i, e)| e.id.map(|id| (id, i)))
+                .collect();
+            let dwells = dwell(&data);
+            let bytes = data.samples.capacity() * std::mem::size_of::<Sample>()
+                + data.events.capacity() * std::mem::size_of::<Event>()
+                + data
+                    .events
+                    .iter()
+                    .map(|e| e.key_name.as_ref().map_or(0, String::capacity))
+                    .sum::<usize>()
+                + data.events.len() * 64
+                + data.warnings.iter().map(String::capacity).sum::<usize>()
+                + 131072;
+            let revision = tl_sha
+                .map(str::to_owned)
+                .ok_or_else(|| anyhow::anyhow!("timeline digest missing"))?;
+            Ok((
+                Snapshot {
+                    revision,
+                    data,
+                    by_id,
+                    dwells,
+                },
+                bytes,
+            ))
+        },
+    )?;
+    Ok(Some(snapshot))
+}
+pub(crate) fn load_cached(gif: &Path) -> Result<Option<Arc<Snapshot>>> {
+    load_snapshot(gif)
 }
 pub fn query(
     gif: &Path,
@@ -87,45 +143,8 @@ pub fn query(
             "invalid time_range"
         );
     }
-    let snapshot = crate::review_cache::get(
-        gif,
-        &[
-            gif.to_path_buf(),
-            path(gif),
-            crate::transaction::manifest(gif),
-        ],
-        || {
-            let data = load(gif)?.context(
-                "no adjacent timeline; input history cannot be reconstructed from pixels",
-            )?;
-            let by_id = data
-                .events
-                .iter()
-                .enumerate()
-                .filter_map(|(i, e)| e.id.map(|id| (id, i)))
-                .collect();
-            let dwells = dwell(&data);
-            let bytes = data.samples.capacity() * std::mem::size_of::<Sample>()
-                + data.events.capacity() * std::mem::size_of::<Event>()
-                + data
-                    .events
-                    .iter()
-                    .map(|e| e.key_name.as_ref().map_or(0, String::capacity))
-                    .sum::<usize>()
-                + data.events.len() * 64
-                + data.warnings.iter().map(String::capacity).sum::<usize>()
-                + 131072;
-            Ok((
-                Snapshot {
-                    revision: crate::identity::sha256(&path(gif))?,
-                    data,
-                    by_id,
-                    dwells,
-                },
-                bytes,
-            ))
-        },
-    )?;
+    let snapshot = load_snapshot(gif)?
+        .context("no adjacent timeline; input history cannot be reconstructed from pixels")?;
     let d = &snapshot.data;
     let asset = d.asset_id.as_deref().context("timeline asset ID missing")?;
     let at = at.map(|t| (t * 1e6) as u64);
@@ -134,15 +153,16 @@ pub fn query(
         d.samples
             .get(d.samples.partition_point(|s| s.media_end_us <= t))
             .filter(|s| s.media_start_us <= t)
+    } else if event_id.is_some() {
+        selected.and_then(|e| {
+            let t = e.media_us?;
+            d.samples
+                .get(d.samples.partition_point(|s| s.media_end_us <= t))
+                .filter(|s| s.media_start_us <= t && e.sample_id == s.id)
+        })
     } else {
         d.samples.iter().find(|s| {
-            if event_id.is_some() {
-                selected.is_some_and(|e| {
-                    e.sample_id == s.id
-                        && e.media_us
-                            .is_some_and(|t| t >= s.media_start_us && t < s.media_end_us)
-                })
-            } else if let Some(t) = utc {
+            if let Some(t) = utc {
                 t >= s
                     .utc_us
                     .saturating_add(s.coverage_start_us.saturating_sub(s.capture_us))
@@ -156,7 +176,7 @@ pub fn query(
     };
     let center = selected
         .and_then(|e| e.media_us)
-        .or(at.filter(|_| sample.is_some()))
+        .or(at.filter(|&t| sample.is_some() || t < d.duration_ms * 1000))
         .or_else(|| {
             sample.map(|s| {
                 let delta = utc
@@ -226,9 +246,12 @@ pub fn query(
             v.as_object_mut().expect("event object").retain(|key,_|["id","device","action","sample_id","offset_us","utc_us","media_us","gif_frame","point","vk","key_name","marker"].contains(&key.as_str()));
         }v
     }).collect();
-    Ok(
-        json!({"timeline":path(gif),"session_id":d.session_id,"asset_id":d.asset_id,"sample_uid":sample.and_then(|s|s.id.map(|id|format!("{}:observation:{id}",d.session_id))),"region":d.region,"width":d.width,"height":d.height,"duration_ms":d.duration_ms,"sample_count":d.samples.len(),"event_count":d.events.len(),"sample":sample,"matched_media_us":center,"markers":d.events.iter().filter(|e|e.device==Device::Marker).collect::<Vec<_>>(),"capture_fps":d.capture_fps,"events":events,"matched_total":filtered.len(),"returned_count":end-offset,"truncated":end<filtered.len(),"next_cursor":(end<filtered.len()).then(||format!("{signature}:{end}")),"order":if center.is_some(){"nearest_center"}else{"chronological"},"event_limit":options.limit,"detail":options.detail,"identity_namespace":{"event":"session_id + observation id","frame":"asset_id + gif_frame"},"dwell_candidates":if options.detail==Detail::Full{&snapshot.dwells[..]}else{&snapshot.dwells[..snapshot.dwells.len().min(4)]},"dwell_total":snapshot.dwells.len(),"dropped_events":d.dropped_events,"warnings":d.warnings,"coordinate_space":"source-region-relative physical pixels; GIF x=x*width/region.width, y=y*height/region.height","accuracy":"capture/hook intervals, not hardware-synchronous timestamps; positional dwell is not semantic hover"}),
-    )
+    let mut out =
+        json!({"timeline":path(gif),"session_id":d.session_id,"asset_id":d.asset_id,"sample_uid":sample.and_then(|s|s.id.map(|id|format!("{}:observation:{id}",d.session_id))),"region":d.region,"width":d.width,"height":d.height,"duration_ms":d.duration_ms,"sample_count":d.samples.len(),"event_count":d.events.len(),"sample":sample,"matched_media_us":center,"markers":d.events.iter().filter(|e|e.device==Device::Marker).collect::<Vec<_>>(),"capture_fps":d.capture_fps,"events":events,"matched_total":filtered.len(),"returned_count":end-offset,"truncated":end<filtered.len(),"next_cursor":(end<filtered.len()).then(||format!("{signature}:{end}")),"order":if center.is_some(){"nearest_center"}else{"chronological"},"event_limit":options.limit,"detail":options.detail,"identity_namespace":{"event":"session_id + observation id","frame":"asset_id + gif_frame"},"dwell_candidates":if options.detail==Detail::Full{&snapshot.dwells[..]}else{&snapshot.dwells[..snapshot.dwells.len().min(4)]},"dwell_total":snapshot.dwells.len(),"dropped_events":d.dropped_events,"warnings":d.warnings,"coordinate_space":"source-region-relative physical pixels; GIF x=x*width/region.width, y=y*height/region.height","accuracy":"capture/hook intervals, not hardware-synchronous timestamps; positional dwell is not semantic hover"});
+    if event_id.is_some() {
+        out["event_found"] = json!(selected.is_some());
+    }
+    Ok(out)
 }
 pub(super) fn dwell(d: &Data) -> Vec<Value> {
     let mut points: Vec<_> = d

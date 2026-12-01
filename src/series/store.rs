@@ -190,7 +190,9 @@ pub fn create(args: &SeriesArgs) -> Result<Plan> {
             if entry.file_type()?.is_dir()
                 && entry.path().extension().is_some_and(|e| e == "framelet")
             {
-                let old = read_index(&entry.path())?;
+                let Ok(old) = read_index(&entry.path()) else {
+                    continue;
+                };
                 if old.request_id.as_ref() == Some(key) {
                     let mut expected = args.clone();
                     expected.output_dir = parent.clone();
@@ -274,18 +276,23 @@ pub fn inspect(input: &Path, offset: usize, limit: usize) -> Result<Value> {
 pub fn discover(root: &Path, offset: usize, limit: usize) -> Result<Value> {
     ensure!(limit > 0 && limit <= 100, "limit must be 1..100");
     let mut groups = vec![];
-    let mut seen = 0;
+    let mut seen = 0usize;
     let mut truncated = false;
     for entry in std::fs::read_dir(root)? {
         seen += 1;
-        if seen > 4096 {
+        if seen > 16_384 {
             truncated = true;
             break;
         }
         let entry = entry?;
-        if entry.file_type()?.is_dir() && entry.path().extension().is_some_and(|e| e == "framelet")
+        if entry.file_type()?.is_dir()
+            && entry.path().extension().is_some_and(|e| e == "framelet")
         {
-            groups.push(entry.path())
+            groups.push(entry.path());
+            if groups.len() >= 4096 {
+                truncated = true;
+                break;
+            }
         }
     }
     groups.sort();
@@ -297,9 +304,12 @@ pub fn discover(root: &Path, offset: usize, limit: usize) -> Result<Value> {
             Err(e) => json!({"directory":p,"state":"unreadable","error":e.to_string()}),
         })
     }
-    Ok(
-        json!({"recordings":items,"truncated":truncated,"next_offset":if offset.saturating_add(limit)<total{Some(offset+limit)}else{None}}),
-    )
+    Ok(json!({
+        "recordings": items,
+        "total": total,
+        "truncated": truncated,
+        "next_offset": if offset.saturating_add(limit) < total { Some(offset + limit) } else { None }
+    }))
 }
 pub fn locate(input: &Path, seconds: f64) -> Result<(PathBuf, f64, u64)> {
     super::ReviewSnapshot::new(input)?.locate(seconds)

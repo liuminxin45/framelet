@@ -21,6 +21,7 @@ pub fn recover(input: &Path) -> Result<Value> {
         "recording owner is still active; stop before recovery"
     );
     let mut checkpoints = vec![];
+    let mut errors = vec![];
     let mut count = 0;
     for entry in std::fs::read_dir(&root)? {
         count += 1;
@@ -31,46 +32,56 @@ pub fn recover(input: &Path) -> Result<Value> {
         let entry = entry?;
         let name = entry.file_name().to_string_lossy().into_owned();
         if name.starts_with(&format!("{}.part-", i.prefix)) && name.ends_with(".segment.json") {
-            let part: Part = read_json(&entry.path(), 512 * 1024)?;
-            let mut check = i.clone();
-            check.parts = vec![part.clone()];
-            validate_index(&check)?;
-            let media = root.join(&part.recording.output);
-            let _media_lease = crate::file_guard::Lease::input(&media)?;
-            ensure!(
-                media.metadata()?.len() == part.recording.bytes,
-                "committed media size mismatch"
-            );
-            if part.recording.manifest.is_some() {
+            let segment_result = (|| -> Result<()> {
+                let part: Part = read_json(&entry.path(), 512 * 1024)?;
+                let mut check = i.clone();
+                check.parts = vec![part.clone()];
+                validate_index(&check)?;
+                let media = root.join(&part.recording.output);
+                let _media_lease = crate::file_guard::Lease::input(&media)?;
                 ensure!(
-                    crate::transaction::manifest(&media).is_file(),
-                    "committed manifest missing"
+                    media.metadata()?.len() == part.recording.bytes,
+                    "committed media size mismatch"
                 );
-                crate::transaction::verify(&media)?;
-            }
-            if !i.parts.iter().any(|p| p.number == part.number) {
-                i.parts.push(part)
+                if part.recording.manifest.is_some() {
+                    ensure!(
+                        crate::transaction::manifest(&media).is_file(),
+                        "committed manifest missing"
+                    );
+                    crate::transaction::verify(&media)?;
+                }
+                if !i.parts.iter().any(|p| p.number == part.number) {
+                    i.parts.push(part);
+                }
+                Ok(())
+            })();
+            if let Err(e) = segment_result
+                && errors.len() < 16
+            {
+                errors.push(format!("{}: {e:#}", entry.path().display()));
             }
         }
     }
-    for entry in std::fs::read_dir(root.join(".work"))? {
-        let entry = entry?;
-        count += 1;
-        ensure!(
-            count <= MAX_PARTS * 8 + 32,
-            "checkpoint directory resource limit"
-        );
-        if entry
-            .file_name()
-            .to_string_lossy()
-            .ends_with(".checkpoint.json")
-        {
-            checkpoints.push(entry.path())
+    let work_dir = root.join(".work");
+    if work_dir.try_exists()? {
+        for entry in std::fs::read_dir(work_dir)? {
+            let entry = entry?;
+            count += 1;
+            ensure!(
+                count <= MAX_PARTS * 8 + 32,
+                "checkpoint directory resource limit"
+            );
+            if entry
+                .file_name()
+                .to_string_lossy()
+                .ends_with(".checkpoint.json")
+            {
+                checkpoints.push(entry.path())
+            }
         }
     }
     checkpoints.sort();
     let mut recovered = 0;
-    let mut errors = vec![];
     for cp in checkpoints {
         let result = (|| -> Result<()> {
             let c: Checkpoint = read_json(&cp, 64 * 1024 * 1024)?;

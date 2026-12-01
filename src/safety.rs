@@ -17,7 +17,10 @@ impl Paths {
             path.is_dir() && path.starts_with(&self.root),
             "output_dir must be a directory inside output_root"
         );
-        let _lease = crate::file_guard::Lease::output(&path.join(".framelet-directory"))?;
+        // Validate non-reparse writability at dispatch time; each downstream operation acquires its own lease.
+        drop(crate::file_guard::Lease::output(
+            &path.join(".framelet-directory"),
+        )?);
         Ok(path)
     }
     pub fn new() -> Result<Self> {
@@ -58,7 +61,7 @@ impl Paths {
             "guide":"docs/agent-guide.md"
         },"workflow":"cache context/catalog -> choose region -> start_recording -> wait_recording ready -> operate UI -> stop_recording -> wait_recording terminal -> analyze -> batch probe uncertain boundaries -> edit and verify","editing_recipe":{"algorithm":"stable-region difference + bisection + frame-interval cache","steps":["inspect duration; identify a single action or extract 4-6 overview frames first","save opening and closing frame_at PNG anchors; select a stable image region that reflects page position","probe midpoint with reference, compare_region, include_image:false; omit output to avoid PNG writes","use comparison.changed_fraction for the boundary predicate; pixel threshold defaults to 24 but tune for content","reuse [timestamp_ms,timestamp_ms+duration_ms) and frame_index to skip repeated queries","stop near 200-500 ms uncertainty; visually confirm boundary images; trim with context and verify 3-4 final frames"],"assumption":"single monotonic action with stable endpoint regions; not semantic importance","decoder_note":"GIF prefix decoding remains sequential; this reduces model images, PNG writes and repeated probes"},"path_policy":"relative paths resolve under output_root; outputs and reads must stay inside configured roots"});
         value["demo_workflow"] = json!({"default_fps":30,"marker_tool":"framelet_mark_recording","marker_limit":64,"marker_ack":"recording_status.markers state=recorded; actual worker UTC/monotonic time and shared observation ID","prepare_tool":"framelet_prepare_demo","quality":"framelet_analyze.result.quality; saved is not approved","guide":"docs/demo-workflow.md","steps":["prepare app and plan before capture","start and await ready","operate real business inputs; optional non-invasive markers, never synthetic anchor clicks","stop immediately after intended result settles; await terminal","analyze once or prepare_demo for a separate candidate","batch-probe opening, each main action and closing; visually review before publication"],"failure":"preserve raw and already published candidates; inspect terminal markers, warnings and pending recovery; never retry UI input automatically"});
-        value["efficient_review"] = json!({"catalog_version":"4.0","tools":25,"wait_tool":"framelet_wait_recording","analyze_tool":"framelet_analyze","batch_tool":"framelet_probe_frames","timeline_defaults":{"detail":"summary","include_moves":false,"limit":8},"result_contract":"short text plus structuredContent; images only where requested","analysis_queue":{"active":1,"queued":2,"deadline_seconds":120},"cache":{"entries":8,"estimated_budget_mib":64,"fresh_seconds":30,"identity":"leased content SHA-256; never mtime alone"},"guide":"docs/performance.md"});
+        value["efficient_review"] = json!({"catalog_version":"4.0","tools":25,"wait_tool":"framelet_wait_recording","analyze_tool":"framelet_analyze","batch_tool":"framelet_probe_frames","timeline_defaults":{"detail":"summary","include_moves":false,"limit":8},"result_contract":"short text plus structuredContent; images only where requested","analysis_queue":{"active":1,"queued":2,"deadline_seconds":120},"cache":{"entries":8,"estimated_budget_mib":64,"fresh_seconds":300,"identity":"leased content SHA-256; never mtime alone"},"guide":"docs/performance.md"});
         value["editing_features"] = json!({"tool":"framelet_edit","options":["ranges","crop","masks","highlight_clicks","max_bytes"],"coordinates":"crop and masks use source GIF pixels","window_handle":"fixed desktop rectangle, may be obscured or move","guide":"skills/framelet/references/editing.md"});
         value["frame_review"] = json!({"default_merge_identical":true,"record_and_edit_option":"merge_identical:false preserves consecutive identical encoded images; CLI --merge-identical false","review":"GIF frame index is not seconds or necessarily a capture sample. Probe playback timestamps for time-based review. One image per second is not frame-by-frame verification; use actual timeline sample times and inspect relevant encoded frames for transient changes.","limits":"Sampling gaps cannot be reconstructed; GIF quantization and centisecond delays still apply. Editing can change frame boundaries. Keep the original and inspect recorded capture intervals.","guide":"docs/timeline.md"});
         value["max_recording_seconds_scope"] =
@@ -111,14 +114,8 @@ impl Paths {
                     !s.contains(':') && !s.ends_with([' ', '.']),
                     "invalid Windows path component"
                 );
-                let stem = s.split('.').next().unwrap_or("").to_ascii_uppercase();
                 ensure!(
-                    ![
-                        "CON", "PRN", "AUX", "NUL", "COM1", "COM2", "COM3", "COM4", "COM5", "COM6",
-                        "COM7", "COM8", "COM9", "LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6",
-                        "LPT7", "LPT8", "LPT9"
-                    ]
-                    .contains(&stem.as_str()),
+                    !is_reserved_windows_name(&s),
                     "reserved Windows device name"
                 );
             }
@@ -156,6 +153,28 @@ impl Paths {
     }
 }
 
+pub fn is_reserved_windows_name(component: &str) -> bool {
+    let stem = component
+        .split('.')
+        .next()
+        .unwrap_or("")
+        .trim_end_matches([' ', '.'])
+        .to_ascii_uppercase();
+    if matches!(
+        stem.as_str(),
+        "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$"
+    ) {
+        return true;
+    }
+    let rest = stem
+        .strip_prefix("COM")
+        .or_else(|| stem.strip_prefix("LPT"));
+    matches!(
+        rest,
+        Some("0" | "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9" | "¹" | "²" | "³")
+    )
+}
+
 pub fn extension(path: &Path, expected: &str) -> Result<()> {
     ensure!(
         path.extension()
@@ -163,4 +182,27 @@ pub fn extension(path: &Path, expected: &str) -> Result<()> {
         "output must use .{expected} extension"
     );
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn detects_reserved_windows_device_names() {
+        for name in [
+            "CON.gif",
+            "NUL .gif",
+            "COM0.gif",
+            "LPT0.gif",
+            "CONIN$.gif",
+            "CONOUT$.gif",
+            "COM¹.gif",
+            "LPT³.gif",
+        ] {
+            assert!(is_reserved_windows_name(name), "{name}");
+        }
+        for name in ["normal.gif", "console.gif", "com10.gif"] {
+            assert!(!is_reserved_windows_name(name), "{name}");
+        }
+    }
 }

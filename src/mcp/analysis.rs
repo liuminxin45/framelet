@@ -27,8 +27,6 @@ pub fn heavy(name: &str) -> bool {
             | "framelet_recover"
             | "framelet_shot"
             | "framelet_doctor"
-            | "framelet_windows"
-            | "framelet_monitors"
             | "framelet_probe_frames"
             | "framelet_analyze"
             | "framelet_prepare_demo"
@@ -51,7 +49,6 @@ pub enum Event {
 }
 pub struct Service {
     tx: Option<mpsc::SyncSender<Work>>,
-    pub rx: mpsc::Receiver<Event>,
     pub pending: HashMap<String, Arc<AtomicBool>>,
     shutdown: Arc<AtomicBool>,
     thread: Option<JoinHandle<()>>,
@@ -62,9 +59,8 @@ impl Service {
             cancel.store(true, Ordering::Relaxed);
         }
     }
-    pub fn new() -> Result<Self> {
+    pub fn new(events: mpsc::SyncSender<super::MainEvent>) -> Result<Self> {
         let (tx, jobs) = mpsc::sync_channel::<Work>(2);
-        let (responses, rx) = mpsc::sync_channel(8);
         let shutdown = Arc::new(AtomicBool::new(false));
         let end = shutdown.clone();
         let thread = std::thread::Builder::new()
@@ -73,45 +69,54 @@ impl Service {
                 let mut worker: Option<Process> = None;
                 let mut last_used = Instant::now();
                 while !end.load(Ordering::Relaxed) {
-                    let work = match jobs.recv_timeout(Duration::from_millis(20)) {
-                        Ok(w) => w,
-                        Err(mpsc::RecvTimeoutError::Timeout) => {
-                            if last_used.elapsed() > Duration::from_secs(30) {
-                                worker.take();
+                    let work = if worker.is_none() {
+                        match jobs.recv() {
+                            Ok(w) => w,
+                            Err(_) => break,
+                        }
+                    } else {
+                        match jobs.recv_timeout(Duration::from_secs(1)) {
+                            Ok(w) => w,
+                            Err(mpsc::RecvTimeoutError::Timeout) => {
+                                if last_used.elapsed() > Duration::from_secs(180) {
+                                    worker.take();
+                                }
+                                continue;
                             }
-                            continue;
+                            Err(_) => break,
                         }
-                        Err(_) => break,
                     };
-                    let outcome = crate::runtime::guard("analysis.host", || {
-                        ensure!(
-                            !work.cancel.load(Ordering::Relaxed),
-                            "analysis cancelled before execution"
-                        );
-                        if worker.is_none() {
-                            worker = Some(Process::new()?);
-                        }
-                        worker
-                            .as_mut()
-                            .context("analysis process unavailable")?
-                            .call(&work, &end, &responses)
-                    });
-                    let response = match outcome {
-                        Ok(v) => v,
-                        Err(e) => {
-                            worker.take();
-                            failure(&e)
+                    let response = if work.cancel.load(Ordering::Relaxed) {
+                        failure(&anyhow::anyhow!("analysis cancelled before execution"))
+                    } else {
+                        let outcome = crate::runtime::guard("analysis.host", || {
+                            if worker.is_none() {
+                                worker = Some(Process::new()?);
+                            }
+                            worker
+                                .as_mut()
+                                .context("analysis process unavailable")?
+                                .call(&work, &end, &events)
+                        });
+                        match outcome {
+                            Ok(v) => v,
+                            Err(e) => {
+                                worker.take();
+                                failure(&e)
+                            }
                         }
                     };
                     last_used = Instant::now();
-                    if responses.send(Event::Reply(work.id, response)).is_err() {
+                    if events
+                        .send(super::MainEvent::Analysis(Event::Reply(work.id, response)))
+                        .is_err()
+                    {
                         break;
                     }
                 }
             })?;
         Ok(Self {
             tx: Some(tx),
-            rx,
             pending: HashMap::new(),
             shutdown,
             thread: Some(thread),
@@ -154,12 +159,10 @@ impl Drop for Service {
             cancel.store(true, Ordering::Relaxed);
         }
         self.tx.take();
-        // Drain results while joining; a full response channel must not deadlock shutdown.
         let began = Instant::now();
         while self.thread.as_ref().is_some_and(|t| !t.is_finished())
             && began.elapsed() < Duration::from_secs(3)
         {
-            while self.rx.try_recv().is_ok() {}
             std::thread::sleep(Duration::from_millis(5));
         }
         if let Some(thread) = self.thread.take().filter(|t| t.is_finished()) {
@@ -252,7 +255,7 @@ impl Process {
         &mut self,
         work: &Work,
         shutdown: &AtomicBool,
-        events: &mpsc::SyncSender<Event>,
+        events: &mpsc::SyncSender<super::MainEvent>,
     ) -> Result<Value> {
         let request = json!({"name":work.name,"arguments":work.args});
         let mut encoded = serde_json::to_vec(&request)?;
@@ -272,7 +275,7 @@ impl Process {
                 start.elapsed() < Duration::from_secs(120),
                 "analysis deadline exceeded"
             );
-            match self.rx.recv_timeout(Duration::from_millis(10)) {
+            match self.rx.recv_timeout(Duration::from_millis(25)) {
                 Ok(Ok(value)) => return Ok(value),
                 Ok(Err(e)) => anyhow::bail!("{e}"),
                 Err(mpsc::RecvTimeoutError::Disconnected) => {
@@ -283,10 +286,10 @@ impl Process {
             if tick.elapsed() >= Duration::from_secs(1) {
                 tick = Instant::now();
                 if let Some(token) = &work.progress {
-                    let _ = events.try_send(Event::Progress(
+                    let _ = events.try_send(super::MainEvent::Analysis(Event::Progress(
                         token.clone(),
                         start.elapsed().as_secs_f64(),
-                    ));
+                    )));
                 }
             }
         }
