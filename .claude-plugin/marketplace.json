@@ -12,8 +12,8 @@
       "name": "framelet",
       "source": {
         "source": "archive",
-        "url": "https://github.com/liuminxin45/framelet/releases/download/v0.5.2/framelet-v0.5.2-claude-plugin.zip",
-        "sha256": "1e42fe8b43cb6250bcb13ac3241a84f4d0f102c86cac26d2a28496943e10076d"
+        "url": "https://github.com/liuminxin45/framelet/releases/download/v0.5.3/framelet-v0.5.3-claude-plugin.zip",
+        "sha256": "d6c110f29603c6c2962ac18973be915472f54fb69fc1a6714ddc0a3c930ff0d3"
       },
       "description": "Windows keyboard/mouse/frame recording and GIF review for software testing and demos."
     }
