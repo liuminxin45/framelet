@@ -1,5 +1,13 @@
 # Changelog
 
+## v0.5.3 — 2026-12-02
+
+- Align `GetWindowRect`-sized WGC captures to `DWMWA_EXTENDED_FRAME_BOUNDS`, propagate WGC callback errors with exact frame/window bounds diagnostics, unify window-bounds queries, cache cursor hotspots, and add Per-Monitor DPI awareness reporting plus HiDPI/session-end handling in the native capture GUI.
+- Pipeline recording capture and encoding with separable 2-pass area-averaging buffer reuse, an open-addressed color palette map, lossless transparent delta quantization, decoded edit-frame caching, `skip_frame_decoding` metadata scans, and unified stop/finalize timeouts.
+- Fix scaled-crop physical coordinate mapping, deduplicate SHA-256 verification and use binary search in timeline/quality analysis, reuse OCR recognizers with whitespace-insensitive CJK fallback, separate frame/metadata review cache budgets, and recover healthy checkpoints independently of corrupt sibling segment files.
+- Switch the MCP server main loop to event-driven blocking, move lightweight window/monitor discovery off the heavy analysis worker, preserve UTF-8 BOMs and rotate client config backups in `%LOCALAPPDATA%\Framelet\Integrations\Backups`, embed `VERSIONINFO` resources dynamically, and add `Swatinem/rust-cache` to CI.
+
+
 ## v0.5.2 — 2026-11-16
 
 - Add explicit identical-frame merging control for recording, rotating series and editing, with timeline-aware AI review guidance.

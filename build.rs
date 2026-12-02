@@ -51,7 +51,7 @@ fn build() -> Result<(), Box<dyn std::error::Error>> {
     let patch = std::env::var("CARGO_PKG_VERSION_PATCH").unwrap_or_else(|_| "0".into());
     let manifest_src = std::fs::read_to_string(root.join("assets/framelet.manifest"))?;
     let manifest_gen = manifest_src.replace(
-        "version=\"0.5.2.0\"",
+        "version=\"0.5.3.0\"",
         &format!("version=\"{major}.{minor}.{patch}.0\""),
     );
     std::fs::write(out_dir.join("framelet.manifest"), manifest_gen)?;
