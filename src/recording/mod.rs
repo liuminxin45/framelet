@@ -367,13 +367,14 @@ pub(crate) fn run_local(
                     source_samples += 1;
                     let new_at = recorder.capture_us_of_last_pending().unwrap_or(at.0);
                     let hold_end = recorder.now_us().max(new_at + 1);
-                    let _ = enc_tx.as_ref().context("encoder channel closed")?.send(
-                        EncodeFrame {
+                    let _ = enc_tx
+                        .as_ref()
+                        .context("encoder channel closed")?
+                        .send(EncodeFrame {
                             raw,
                             delay: 1,
                             hold_end_us: hold_end,
-                        },
-                    );
+                        });
                 }
                 break;
             }

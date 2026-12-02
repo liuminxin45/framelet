@@ -154,10 +154,7 @@ pub fn discover(root: &Path) -> Value {
             let name = entry.file_name();
             let name_str = name.to_string_lossy();
             if ft.is_dir() && !ft.is_symlink() {
-                if depth < 1
-                    && !name_str.starts_with('.')
-                    && !name_str.ends_with(".framelet")
-                {
+                if depth < 1 && !name_str.starts_with('.') && !name_str.ends_with(".framelet") {
                     queue.push_back((entry.path(), depth + 1));
                 }
             } else if ft.is_file()

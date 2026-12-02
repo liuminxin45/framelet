@@ -194,11 +194,10 @@ impl Sessions {
         self.reap();
         if let Some(s) = self.active.as_ref().filter(|s| s.id == id) {
             let phase = s.control.phase.load(Ordering::Relaxed);
-            let stop_or_cancel = s.control.stop.load(Ordering::Relaxed)
-                || s.control.cancel.load(Ordering::Relaxed);
-            let ready = !stop_or_cancel
-                && phase == 1
-                && s.control.samples.load(Ordering::Relaxed) > 0;
+            let stop_or_cancel =
+                s.control.stop.load(Ordering::Relaxed) || s.control.cancel.load(Ordering::Relaxed);
+            let ready =
+                !stop_or_cancel && phase == 1 && s.control.samples.load(Ordering::Relaxed) > 0;
             return Ok((false, ready));
         }
         if self.history.iter().any(|s| s["session_id"] == id) {

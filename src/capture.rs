@@ -272,7 +272,12 @@ impl Grabber {
             let src =
                 std::slice::from_raw_parts(self.bits, r.width as usize * r.height as usize * 4);
             rgb.resize(src.len() / 4 * 3, 0);
-            for (dst, p) in rgb.as_chunks_mut::<3>().0.iter_mut().zip(src.as_chunks::<4>().0) {
+            for (dst, p) in rgb
+                .as_chunks_mut::<3>()
+                .0
+                .iter_mut()
+                .zip(src.as_chunks::<4>().0)
+            {
                 dst[0] = p[2];
                 dst[1] = p[1];
                 dst[2] = p[0];

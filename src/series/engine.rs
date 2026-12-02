@@ -274,11 +274,7 @@ pub fn run_local(plan: &Plan, c: &Control, mut notify: impl FnMut(&Control)) -> 
                     h,
                     &a.masks,
                 );
-                let next_frame = if used_scaled {
-                    scaled.clone()
-                } else {
-                    rgb
-                };
+                let next_frame = if used_scaled { scaled.clone() } else { rgb };
                 current.observe_transform(transform.elapsed());
                 if delay > 0
                     && let Some((prev_rgb, _)) = previous.take()
@@ -307,7 +303,8 @@ pub fn run_local(plan: &Plan, c: &Control, mut notify: impl FnMut(&Control)) -> 
                 let target = global_cs.min(boundary).saturating_sub(start_cs);
                 let delay = target.saturating_sub(current.duration_cs).min(30000);
                 if delay > 0 {
-                    let (prev_rgb, prev_at) = previous.take().context("pending frame disappeared")?;
+                    let (prev_rgb, prev_at) =
+                        previous.take().context("pending frame disappeared")?;
                     let hold_end = recorder.now_us().max(prev_at + 1);
                     recorder.advance_floor(hold_end);
                     current.push(prev_rgb, delay as u16)?;

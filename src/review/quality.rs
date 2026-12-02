@@ -133,7 +133,8 @@ pub fn report(
                 .get(idx)
                 .is_some_and(|w| w[0].saturating_mul(1000) < end_us)
         };
-        let same_window = |a: &crate::timeline::model::Sample, b: &crate::timeline::model::Sample| {
+        let same_window = |a: &crate::timeline::model::Sample,
+                           b: &crate::timeline::model::Sample| {
             let idx = windows.partition_point(|w| w[1].saturating_mul(1000) <= a.media_start_us);
             windows.get(idx).is_some_and(|w| {
                 a.media_start_us < w[1].saturating_mul(1000)

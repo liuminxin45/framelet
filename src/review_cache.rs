@@ -164,7 +164,11 @@ pub fn get_with_stamp<T: Any + Send + Sync>(
                     .entries
                     .iter()
                     .position(|e| e.tag.starts_with("frame:"))
-                    .or(if cache.entries.is_empty() { None } else { Some(0) });
+                    .or(if cache.entries.is_empty() {
+                        None
+                    } else {
+                        Some(0)
+                    });
                 if let Some(pos) = pos
                     && let Some(e) = cache.entries.remove(pos)
                 {

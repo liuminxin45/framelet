@@ -337,13 +337,7 @@ unsafe fn start(hwnd: HWND, paused: bool) {
         GetLocalTime(&mut st);
         let path = a.folder.join(format!(
             "framelet-{:04}{:02}{:02}-{:02}{:02}{:02}-{:03}.gif",
-            st.wYear,
-            st.wMonth,
-            st.wDay,
-            st.wHour,
-            st.wMinute,
-            st.wSecond,
-            st.wMilliseconds
+            st.wYear, st.wMonth, st.wDay, st.wHour, st.wMinute, st.wSecond, st.wMilliseconds
         ));
         match start_worker(r, fps, cursor, path, paused) {
             Ok(worker) => a.session = Some(worker),

@@ -9,10 +9,10 @@ pub use mapping::{remap, transform_coordinates};
 #[cfg(test)]
 use model::*;
 pub use model::{Data, Device};
-pub use query::{Options as QueryOptions, query};
 pub(crate) use query::load_cached;
+pub use query::{Options as QueryOptions, query};
 pub use recorder::Recorder;
-pub use store::{available, load, publish};
 pub(crate) use store::load_with_digests;
+pub use store::{available, load, publish};
 
 pub use store::path as sidecar_path;

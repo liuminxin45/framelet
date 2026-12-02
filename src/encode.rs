@@ -372,8 +372,7 @@ impl GifWriter {
         self.flush()?;
         let began = std::time::Instant::now();
         let mut frame = if !self.previous.is_empty()
-            && let Some(transparent) =
-                self.quantize_transparent(x, y, w as u16, h as u16, &rgb)
+            && let Some(transparent) = self.quantize_transparent(x, y, w as u16, h as u16, &rgb)
         {
             transparent
         } else {
@@ -932,139 +931,139 @@ fn edit_attempt(
     let work = {
         let mut process_frame =
             |at: u64, delay_ms: u64, w: u32, h: u32, rgb: &[u8]| -> Result<bool> {
-            let time = at as f64 / 1000.0;
-            let next = (at + delay_ms) as f64 / 1000.0;
-            last_seen_end = next;
-            for &(start, end) in &ranges {
-                let lo = (time.max(start) * 1e6).round() as u64;
-                let hi = (next.min(end) * 1e6).round() as u64;
-                if hi <= lo {
-                    continue;
-                }
-                let first = clicks.partition_point(|c| c.0.saturating_add(350_000) <= lo);
-                let last = clicks.partition_point(|c| c.0 < hi);
-                let relevant = &clicks[first..last];
-                let mut cuts = vec![lo, hi];
-                for &(t, _, _) in relevant {
-                    if t > lo && t < hi {
-                        cuts.push(t);
+                let time = at as f64 / 1000.0;
+                let next = (at + delay_ms) as f64 / 1000.0;
+                last_seen_end = next;
+                for &(start, end) in &ranges {
+                    let lo = (time.max(start) * 1e6).round() as u64;
+                    let hi = (next.min(end) * 1e6).round() as u64;
+                    if hi <= lo {
+                        continue;
                     }
-                    let stop = t.saturating_add(350_000);
-                    if stop > lo && stop < hi {
-                        cuts.push(stop);
-                    }
-                }
-                cuts.sort_unstable();
-                cuts.dedup();
-                for bounds in cuts.windows(2) {
-                    let (src_start, src_end) = (bounds[0], bounds[1]);
-                    let included = (src_end - src_start) as f64 / 1e6;
-                    let desired = included / speed * 100.0 + timing_error;
-                    let mut delay = desired.round().max(1.0) as u64;
-                    timing_error = desired - delay as f64;
-                    output_cs += delay;
-                    ensure!(
-                        output_cs <= 360_000,
-                        "edited GIF exceeds 1 hour duration budget"
-                    );
-                    if writer.is_none() {
-                        let r = crop.unwrap_or(crate::capture::Region {
-                            x: 0,
-                            y: 0,
-                            width: w,
-                            height: h,
-                        });
-                        writer = Some(GifWriter::new(output, r.width, r.height, 10)?);
-                        writer
-                            .as_mut()
-                            .context("writer missing")?
-                            .set_merge_identical(merge_identical);
-                        if let Some(limit) = max_bytes {
-                            writer.as_mut().context("editor missing")?.set_limit(limit);
+                    let first = clicks.partition_point(|c| c.0.saturating_add(350_000) <= lo);
+                    let last = clicks.partition_point(|c| c.0 < hi);
+                    let relevant = &clicks[first..last];
+                    let mut cuts = vec![lo, hi];
+                    for &(t, _, _) in relevant {
+                        if t > lo && t < hi {
+                            cuts.push(t);
+                        }
+                        let stop = t.saturating_add(350_000);
+                        if stop > lo && stop < hi {
+                            cuts.push(stop);
                         }
                     }
-                    let mut pixels = rgb.to_vec();
-                    if color_bits < 8 {
-                        let levels = (1u16 << color_bits) - 1;
-                        for channel in &mut pixels {
-                            let level = (u16::from(*channel) * levels + 127) / 255;
-                            *channel = (level * 255 / levels) as u8;
-                        }
-                    }
-                    for mask in masks {
-                        for y in mask.y as usize..mask.y as usize + mask.height as usize {
-                            let i = (y * w as usize + mask.x as usize) * 3;
-                            pixels[i..i + mask.width as usize * 3].fill(24);
-                        }
-                    }
-                    if let Some(r) = crop {
-                        let mut clipped =
-                            Vec::with_capacity(r.width as usize * r.height as usize * 3);
-                        for y in r.y as usize..r.y as usize + r.height as usize {
-                            let i = (y * w as usize + r.x as usize) * 3;
-                            clipped.extend_from_slice(&pixels[i..i + r.width as usize * 3]);
-                        }
-                        pixels = clipped;
-                    }
-                    let mid = src_start + (src_end - src_start) / 2;
-                    let (ow, oh) = crop.map_or((width, height), |r| (r.width, r.height));
-                    let (ox, oy) = crop.map_or((0, 0), |r| (r.x, r.y));
-                    for &(t, x, y) in relevant {
-                        if t > mid || mid >= t.saturating_add(350_000) {
-                            continue;
-                        }
-                        for dy in -10i32..=10 {
-                            for dx in -10i32..=10 {
-                                let dist = dx * dx + dy * dy;
-                                let (px, py) = (x + dx, y + dy);
-                                if !(64..=100).contains(&dist)
-                                    || px < 0
-                                    || py < 0
-                                    || px >= ow as i32
-                                    || py >= oh as i32
-                                {
-                                    continue;
-                                }
-                                let (sx, sy) = (px + ox, py + oy);
-                                if masks.iter().any(|r| {
-                                    sx >= r.x
-                                        && sy >= r.y
-                                        && i64::from(sx) < i64::from(r.x) + i64::from(r.width)
-                                        && i64::from(sy) < i64::from(r.y) + i64::from(r.height)
-                                }) {
-                                    continue;
-                                }
-                                let i = (py as usize * ow as usize + px as usize) * 3;
-                                pixels[i..i + 3].copy_from_slice(&[255, 80, 40]);
+                    cuts.sort_unstable();
+                    cuts.dedup();
+                    for bounds in cuts.windows(2) {
+                        let (src_start, src_end) = (bounds[0], bounds[1]);
+                        let included = (src_end - src_start) as f64 / 1e6;
+                        let desired = included / speed * 100.0 + timing_error;
+                        let mut delay = desired.round().max(1.0) as u64;
+                        timing_error = desired - delay as f64;
+                        output_cs += delay;
+                        ensure!(
+                            output_cs <= 360_000,
+                            "edited GIF exceeds 1 hour duration budget"
+                        );
+                        if writer.is_none() {
+                            let r = crop.unwrap_or(crate::capture::Region {
+                                x: 0,
+                                y: 0,
+                                width: w,
+                                height: h,
+                            });
+                            writer = Some(GifWriter::new(output, r.width, r.height, 10)?);
+                            writer
+                                .as_mut()
+                                .context("writer missing")?
+                                .set_merge_identical(merge_identical);
+                            if let Some(limit) = max_bytes {
+                                writer.as_mut().context("editor missing")?.set_limit(limit);
                             }
                         }
-                    }
-                    while delay > 0 {
-                        let part = delay.min(65535);
-                        let w = writer.as_mut().context("GIF editor not initialized")?;
-                        let out_start = w.duration_cs * 10_000;
-                        let frame = if delay <= 65535 {
-                            std::mem::take(&mut pixels)
-                        } else {
-                            pixels.clone()
-                        };
-                        w.push(frame, part as u16)?;
-                        // Split long holds while preserving the exact rounded output duration.
-                        let total = desired.round().max(1.0) as u64;
-                        let consumed = total - delay;
-                        spans.push((
-                            src_start + (src_end - src_start) * consumed / total,
-                            src_start + (src_end - src_start) * (consumed + part) / total,
-                            out_start,
-                            w.duration_cs * 10_000,
-                            w.frames,
-                        ));
-                        delay -= part;
+                        let mut pixels = rgb.to_vec();
+                        if color_bits < 8 {
+                            let levels = (1u16 << color_bits) - 1;
+                            for channel in &mut pixels {
+                                let level = (u16::from(*channel) * levels + 127) / 255;
+                                *channel = (level * 255 / levels) as u8;
+                            }
+                        }
+                        for mask in masks {
+                            for y in mask.y as usize..mask.y as usize + mask.height as usize {
+                                let i = (y * w as usize + mask.x as usize) * 3;
+                                pixels[i..i + mask.width as usize * 3].fill(24);
+                            }
+                        }
+                        if let Some(r) = crop {
+                            let mut clipped =
+                                Vec::with_capacity(r.width as usize * r.height as usize * 3);
+                            for y in r.y as usize..r.y as usize + r.height as usize {
+                                let i = (y * w as usize + r.x as usize) * 3;
+                                clipped.extend_from_slice(&pixels[i..i + r.width as usize * 3]);
+                            }
+                            pixels = clipped;
+                        }
+                        let mid = src_start + (src_end - src_start) / 2;
+                        let (ow, oh) = crop.map_or((width, height), |r| (r.width, r.height));
+                        let (ox, oy) = crop.map_or((0, 0), |r| (r.x, r.y));
+                        for &(t, x, y) in relevant {
+                            if t > mid || mid >= t.saturating_add(350_000) {
+                                continue;
+                            }
+                            for dy in -10i32..=10 {
+                                for dx in -10i32..=10 {
+                                    let dist = dx * dx + dy * dy;
+                                    let (px, py) = (x + dx, y + dy);
+                                    if !(64..=100).contains(&dist)
+                                        || px < 0
+                                        || py < 0
+                                        || px >= ow as i32
+                                        || py >= oh as i32
+                                    {
+                                        continue;
+                                    }
+                                    let (sx, sy) = (px + ox, py + oy);
+                                    if masks.iter().any(|r| {
+                                        sx >= r.x
+                                            && sy >= r.y
+                                            && i64::from(sx) < i64::from(r.x) + i64::from(r.width)
+                                            && i64::from(sy) < i64::from(r.y) + i64::from(r.height)
+                                    }) {
+                                        continue;
+                                    }
+                                    let i = (py as usize * ow as usize + px as usize) * 3;
+                                    pixels[i..i + 3].copy_from_slice(&[255, 80, 40]);
+                                }
+                            }
+                        }
+                        while delay > 0 {
+                            let part = delay.min(65535);
+                            let w = writer.as_mut().context("GIF editor not initialized")?;
+                            let out_start = w.duration_cs * 10_000;
+                            let frame = if delay <= 65535 {
+                                std::mem::take(&mut pixels)
+                            } else {
+                                pixels.clone()
+                            };
+                            w.push(frame, part as u16)?;
+                            // Split long holds while preserving the exact rounded output duration.
+                            let total = desired.round().max(1.0) as u64;
+                            let consumed = total - delay;
+                            spans.push((
+                                src_start + (src_end - src_start) * consumed / total,
+                                src_start + (src_end - src_start) * (consumed + part) / total,
+                                out_start,
+                                w.duration_cs * 10_000,
+                                w.frames,
+                            ));
+                            delay -= part;
+                        }
                     }
                 }
-            }
-            Ok(next < ranges.last().map_or(0.0, |r| r.1))
-        };
+                Ok(next < ranges.last().map_or(0.0, |r| r.1))
+            };
         if replay_cached {
             let c = cache.as_ref().context("missing edit frame cache")?;
             last_seen_end = c.last_seen_end;

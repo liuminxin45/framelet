@@ -177,13 +177,7 @@ pub fn run(a: &Args) -> Result<Value> {
         range[1] = range[1].min(effective_end);
     }
     let matched_ranges = ranges.len();
-    let quality = super::quality::report(
-        timeline_data,
-        &holds,
-        begin,
-        effective_end,
-        &ranges,
-    );
+    let quality = super::quality::report(timeline_data, &holds, begin, effective_end, &ranges);
     ranges.truncate(32);
     peaks.sort_by_key(|p| p.1);
     let peaks: Vec<Value> = peaks.into_iter().map(|p| p.2).collect();

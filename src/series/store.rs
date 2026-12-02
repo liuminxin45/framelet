@@ -285,8 +285,7 @@ pub fn discover(root: &Path, offset: usize, limit: usize) -> Result<Value> {
             break;
         }
         let entry = entry?;
-        if entry.file_type()?.is_dir()
-            && entry.path().extension().is_some_and(|e| e == "framelet")
+        if entry.file_type()?.is_dir() && entry.path().extension().is_some_and(|e| e == "framelet")
         {
             groups.push(entry.path());
             if groups.len() >= 4096 {
