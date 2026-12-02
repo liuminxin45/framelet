@@ -65,9 +65,7 @@ impl Recognizer {
         if lower_text.contains(&lower_query) {
             return Ok(true);
         }
-        if !lower_query.chars().any(char::is_whitespace)
-            && lower_query.chars().any(|c| !c.is_ascii())
-        {
+        if !lower_query.chars().any(char::is_whitespace) && !lower_query.is_ascii() {
             let compact: String = lower_text.chars().filter(|c| !c.is_whitespace()).collect();
             return Ok(compact.contains(&lower_query));
         }

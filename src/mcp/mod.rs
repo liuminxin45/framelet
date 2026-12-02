@@ -12,7 +12,7 @@ use std::{
     sync::{atomic::Ordering, mpsc},
     time::Duration,
 };
-enum Input {
+pub(super) enum Input {
     Request(Vec<u8>),
     Oversized,
     Failed(String),

@@ -449,6 +449,7 @@ impl Recorder {
             cursor,
         });
     }
+    #[cfg(test)]
     pub fn pushed(&mut self, start: u64, end: u64, frame: u64) {
         self.pushed_with_end(start, end, frame, self.now_us());
     }

@@ -146,6 +146,7 @@ pub(crate) fn transform_into(
     true
 }
 
+#[cfg(test)]
 pub fn transform(mut rgb: Vec<u8>, r: Region, w: u32, h: u32, masks: &[Region]) -> Vec<u8> {
     let mut out = Vec::new();
     let mut horiz = Vec::new();
@@ -155,6 +156,8 @@ pub fn transform(mut rgb: Vec<u8>, r: Region, w: u32, h: u32, masks: &[Region]) 
         rgb
     }
 }
+
+type SpanMapping = (u64, u64, u64, u64);
 
 struct EncodeFrame {
     raw: Vec<u8>,
@@ -200,7 +203,7 @@ pub(crate) fn run_local(
     let masks = a.masks.clone();
     let encoder_thread = std::thread::Builder::new()
         .name("framelet-encoder".into())
-        .spawn(move || -> Result<(Stats, Vec<(u64, u64, u64, u64)>)> {
+        .spawn(move || -> Result<(Stats, Vec<SpanMapping>)> {
             let mut scaled = Vec::new();
             let mut horiz = Vec::new();
             let mut mappings = Vec::new();

@@ -582,12 +582,10 @@ fn bounds(a: &[u8], b: &[u8], w: usize, h: usize) -> Option<(usize, usize, usize
         return Some((0, 0, w, h));
     }
     let stride = w * 3;
-    let Some(miny) = (0..h).find(|&y| {
+    let miny = (0..h).find(|&y| {
         let row = y * stride;
         a[row..row + stride] != b[row..row + stride]
-    }) else {
-        return None;
-    };
+    })?;
     let maxy = (miny..h)
         .rfind(|&y| {
             let row = y * stride;
@@ -1132,7 +1130,7 @@ fn edit_attempt(
                     return Err(err);
                 }
             };
-            if let Some(c) = cache.as_deref_mut().filter(|c| !c.overflowed) {
+            if let Some(c) = cache.filter(|c| !c.overflowed) {
                 c.complete = true;
                 c.work = crate::frames::DecodeStats {
                     decoded_frames: work.decoded_frames,
@@ -1192,17 +1190,18 @@ fn edit_attempt(
         compression_color_bits_per_channel: color_bits,
     })
 }
+pub(crate) type Inventory = (serde_json::Value, Vec<(u64, u64)>);
 pub fn inspect(input: &Path) -> Result<serde_json::Value> {
     Ok(inventory(input)?.0.clone())
 }
-pub(crate) fn inventory(input: &Path) -> Result<Arc<(serde_json::Value, Vec<(u64, u64)>)>> {
+pub(crate) fn inventory(input: &Path) -> Result<Arc<Inventory>> {
     crate::review_cache::get(input, &[input.to_path_buf()], || {
         let value = inventory_uncached(input)?;
         let bytes = value.1.capacity() * 16 + 1024;
         Ok((value, bytes))
     })
 }
-fn inventory_uncached(input: &Path) -> Result<(serde_json::Value, Vec<(u64, u64)>)> {
+fn inventory_uncached(input: &Path) -> Result<Inventory> {
     let _lease = crate::file_guard::Lease::input(input)?;
     ensure!(
         std::fs::metadata(input)?.len() <= 512 * 1024 * 1024,
