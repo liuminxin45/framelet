@@ -447,7 +447,10 @@ fn corrupt_segment_and_unreadable_group_do_not_block_recovery_or_creation() {
         .with_extension("checkpoint.json");
     crate::storage::replace_json(&cp, &c).unwrap();
     assert!(c.target.ends_with(".part-000001.gif"));
-    let bad_segment = group.join(c.target.replace(".part-000001.gif", ".part-000002.segment.json"));
+    let bad_segment = group.join(
+        c.target
+            .replace(".part-000001.gif", ".part-000002.segment.json"),
+    );
     std::fs::write(bad_segment, b"{not valid json").unwrap();
     let recovered = super::recover(&group).unwrap();
     assert_eq!(recovered["recovered_parts"], 1);
