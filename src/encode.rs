@@ -531,7 +531,7 @@ impl GifWriter {
             capture_metrics: self.capture_metrics(self.duration_cs * 10),
         })
     }
-    pub(crate) fn finish_media(mut self) -> Result<Stats> {
+    pub(crate) fn finish_media(self) -> Result<Stats> {
         self.finish()
     }
     pub fn finish(mut self) -> Result<Stats> {
@@ -924,10 +924,14 @@ fn edit_attempt(
     let mut writer: Option<GifWriter> = None;
     let mut timing_error = 0.0;
     let mut output_cs = 0u64;
-    let mut last_seen_end = 0.0f64;
     let replay_cached = cache
         .as_deref()
         .is_some_and(|c| c.complete && !c.overflowed);
+    let mut last_seen_end = if replay_cached {
+        cache.as_deref().map_or(0.0, |c| c.last_seen_end)
+    } else {
+        0.0
+    };
     let work = {
         let mut process_frame =
             |at: u64, delay_ms: u64, w: u32, h: u32, rgb: &[u8]| -> Result<bool> {
@@ -1066,7 +1070,6 @@ fn edit_attempt(
             };
         if replay_cached {
             let c = cache.as_ref().context("missing edit frame cache")?;
-            last_seen_end = c.last_seen_end;
             for f in &c.frames {
                 if !process_frame(f.at, f.delay_ms, f.w, f.h, &f.rgb)? {
                     break;

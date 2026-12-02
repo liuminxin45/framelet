@@ -647,6 +647,7 @@ mod rotation_tests {
             thread: None,
             tid: 0,
             pending: VecDeque::new(),
+            last_floor_us: 0,
             data: Data {
                 schema: 3,
                 capture_fps: Some(30),
