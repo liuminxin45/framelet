@@ -15,8 +15,85 @@ use windows_capture::{
 use windows_sys::Win32::{
     Foundation::{HWND, RECT},
     Graphics::Dwm::{DWMWA_EXTENDED_FRAME_BOUNDS, DwmGetWindowAttribute},
-    UI::WindowsAndMessaging::{IsIconic, IsWindow, IsWindowVisible},
+    UI::WindowsAndMessaging::{GetWindowRect, IsIconic, IsWindow, IsWindowVisible},
 };
+
+fn window_outer_rect(handle: u64) -> Option<Region> {
+    let hwnd = usize::try_from(handle).ok()? as HWND;
+    unsafe {
+        if hwnd.is_null() || IsWindow(hwnd) == 0 {
+            return None;
+        }
+        let mut rect = RECT::default();
+        if GetWindowRect(hwnd, &mut rect) == 0 {
+            return None;
+        }
+        let width = u32::try_from(i64::from(rect.right) - i64::from(rect.left)).ok()?;
+        let height = u32::try_from(i64::from(rect.bottom) - i64::from(rect.top)).ok()?;
+        Some(Region {
+            x: rect.left,
+            y: rect.top,
+            width,
+            height,
+        })
+    }
+}
+
+fn copy_expected_bgra(
+    pixels: &[u8],
+    fw: u32,
+    fh: u32,
+    expected: Region,
+    outer: Option<Region>,
+    dst: &mut Vec<u8>,
+) -> Result<()> {
+    if expected.width == 0 || expected.height == 0 {
+        dst.clear();
+        return Ok(());
+    }
+    if (fw, fh) == (expected.width, expected.height) {
+        let need = expected.width as usize * expected.height as usize * 4;
+        ensure!(pixels.len() >= need, "WGC frame buffer truncated");
+        dst.clear();
+        dst.extend_from_slice(&pixels[..need]);
+        return Ok(());
+    }
+    if let Some(win) = outer
+        && (fw, fh) == (win.width, win.height)
+        && expected.x >= win.x
+        && expected.y >= win.y
+        && let (Some(ox), Some(oy)) = (
+            u32::try_from(i64::from(expected.x) - i64::from(win.x)).ok(),
+            u32::try_from(i64::from(expected.y) - i64::from(win.y)).ok(),
+        )
+        && ox.saturating_add(expected.width) <= fw
+        && oy.saturating_add(expected.height) <= fh
+    {
+        let src_stride = fw as usize * 4;
+        let dst_stride = expected.width as usize * 4;
+        let need = (oy as usize + expected.height as usize - 1) * src_stride
+            + (ox as usize + expected.width as usize) * 4;
+        ensure!(pixels.len() >= need, "WGC cropped frame buffer truncated");
+        dst.clear();
+        dst.reserve(expected.height as usize * dst_stride);
+        for row in oy as usize..oy as usize + expected.height as usize {
+            let start = row * src_stride + ox as usize * 4;
+            dst.extend_from_slice(&pixels[start..start + dst_stride]);
+        }
+        return Ok(());
+    }
+    let win_desc = outer.map_or_else(
+        || "none".to_string(),
+        |w| format!("{}x{}@{},{}", w.width, w.height, w.x, w.y),
+    );
+    anyhow::bail!(
+        "WGC surface dimensions changed or differ from the initial window bounds (frame={fw}x{fh}, expected={}x{}@{},{}, window={win_desc})",
+        expected.width,
+        expected.height,
+        expected.x,
+        expected.y
+    );
+}
 
 pub fn region(handle: u64) -> Result<Region> {
     let hwnd = usize::try_from(handle)? as HWND;
@@ -57,36 +134,35 @@ type Latest = Arc<Mutex<SharedFrame>>;
 struct Handler {
     latest: Latest,
     expected: Region,
+    outer: Option<Region>,
     scratch: Vec<u8>,
 }
 impl GraphicsCaptureApiHandler for Handler {
-    type Flags = (Latest, Region);
+    type Flags = (Latest, Region, Option<Region>);
     type Error = anyhow::Error;
 
     fn new(context: Context<Self::Flags>) -> Result<Self> {
-        let (latest, expected) = context.flags;
+        let (latest, expected, outer) = context.flags;
         Ok(Self {
             latest,
             expected,
+            outer,
             scratch: Vec::new(),
         })
     }
 
     fn on_frame_arrived(&mut self, frame: &mut Frame, _: InternalCaptureControl) -> Result<()> {
         let result: Result<()> = (|| {
-            ensure!(
-                (frame.width(), frame.height()) == (self.expected.width, self.expected.height),
-                "WGC surface dimensions changed or differ from the initial window bounds"
-            );
+            let fw = frame.width();
+            let fh = frame.height();
             let data = frame.buffer()?;
             let pixels = data.as_nopadding_buffer(&mut self.scratch);
             let mut lock = self
                 .latest
                 .lock()
                 .map_err(|_| anyhow::anyhow!("WGC frame buffer unavailable"))?;
+            copy_expected_bgra(pixels, fw, fh, self.expected, self.outer, &mut lock.bgra)?;
             lock.generation += 1;
-            lock.bgra.clear();
-            lock.bgra.extend_from_slice(pixels);
             Ok(())
         })();
         if let Err(e) = &result
@@ -113,6 +189,7 @@ impl WindowSource {
             region(handle)? == expected,
             "WGC window bounds changed before capture"
         );
+        let outer = window_outer_rect(handle);
         let latest = Latest::default();
         let settings = Settings::new(
             Window::from_raw_hwnd(usize::try_from(handle)? as HWND),
@@ -126,7 +203,7 @@ impl WindowSource {
             MinimumUpdateIntervalSettings::Default,
             DirtyRegionSettings::Default,
             ColorFormat::Bgra8,
-            (latest.clone(), expected),
+            (latest.clone(), expected, outer),
         );
         let control = Handler::start_free_threaded(settings)
             .map_err(|e| anyhow::anyhow!("WGC window capture initialization failed: {e:?}"))?;
@@ -211,5 +288,47 @@ impl Drop for WindowSource {
         if let Some(control) = self.control.take() {
             let _ = control.stop();
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn copy_expected_bgra_crops_outer_border_and_reports_mismatch() {
+        let expected = Region {
+            x: 27,
+            y: 20,
+            width: 2,
+            height: 2,
+        };
+        let mut dst = Vec::new();
+        let exact = vec![1u8; 2 * 2 * 4];
+        copy_expected_bgra(&exact, 2, 2, expected, None, &mut dst).unwrap();
+        assert_eq!(dst, exact);
+
+        let outer = Region {
+            x: 20,
+            y: 20,
+            width: 16,
+            height: 9,
+        };
+        let mut padded = vec![0u8; 16 * 9 * 4];
+        for row in 0..2usize {
+            for col in 0..2usize {
+                let idx = (row * 16 + (7 + col)) * 4;
+                padded[idx..idx + 4].copy_from_slice(&[10, 20, 30, 255]);
+            }
+        }
+        copy_expected_bgra(&padded, 16, 9, expected, Some(outer), &mut dst).unwrap();
+        assert_eq!(dst, [10, 20, 30, 255].repeat(4));
+
+        let err = copy_expected_bgra(&padded, 15, 9, expected, Some(outer), &mut dst)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("frame=15x9"), "{err}");
+        assert!(err.contains("expected=2x2@27,20"), "{err}");
+        assert!(err.contains("window=16x9@20,20"), "{err}");
     }
 }
