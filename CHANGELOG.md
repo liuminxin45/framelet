@@ -5,6 +5,7 @@
 - Support ephemeral in-memory PNG previews in `framelet_analyze`, `framelet_probe_frames`, and `framelet_frame_at` when `include_image:true` is passed without `output`, avoiding intermediate PNG files on disk while preserving the 960 px / 1 MiB preview contract.
 - Add the bounded `framelet_cleanup` MCP tool (catalog 4.0 / 26 MCP tools) with `output_root` containment, symlink/reparse rejection, active-recording and pending-transaction guards, and optional adjacent `.timeline.json`/`.capture.json` sidecar cleanup (`include_sidecars:true`).
 - Expose `artifact_hygiene` metadata in `framelet_context` and update agent instructions, official `skills/framelet/` guides, docs, and verification suites to prefer zero-disk previews, keep final deliverables compact, and clean up intermediate artifacts after visual approval.
+- Update locked `serde_json` dependency from `1.0.154` to `1.0.157` (`RUSTSEC-2026-0649`, `RUSTSEC-2026-0650`, `RUSTSEC-2026-0659`).
 
 
 ## v0.5.3 — 2026-12-02

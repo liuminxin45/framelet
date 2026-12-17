@@ -167,7 +167,9 @@ impl Paths {
                     "cannot delete path while recording is active"
                 );
             }
-            if resolved.extension().is_some_and(|e| e.eq_ignore_ascii_case("gif"))
+            if resolved
+                .extension()
+                .is_some_and(|e| e.eq_ignore_ascii_case("gif"))
                 && crate::transaction::pending(&resolved).try_exists()?
             {
                 anyhow::bail!(
@@ -383,7 +385,11 @@ mod tests {
 
         assert!(paths.cleanup_target(".").is_err());
         assert!(paths.cleanup_target("../outside.gif").is_err());
-        assert!(paths.cleanup_paths(&["raw.gif".into()], true, Some(&gif)).is_err());
+        assert!(
+            paths
+                .cleanup_paths(&["raw.gif".into()], true, Some(&gif))
+                .is_err()
+        );
 
         let result = paths
             .cleanup_paths(&["raw.gif".into(), "frames".into()], true, None)

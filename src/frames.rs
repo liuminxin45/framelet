@@ -547,8 +547,7 @@ pub fn at_with_preview(
 ) -> Result<(serde_json::Value, Option<(u32, u32, Vec<u8>)>)> {
     if crate::series::is_group(input) {
         let (file, local, start) = crate::series::locate(input, seconds)?;
-        let (mut value, preview) =
-            at_with_preview(&file, local, output, include_image, options)?;
+        let (mut value, preview) = at_with_preview(&file, local, output, include_image, options)?;
         value["recording_group"] = serde_json::json!(input);
         value["segment_start_ms"] = serde_json::json!(start);
         value["global_requested_ms"] = serde_json::json!((seconds * 1000.0).floor() as u64);

@@ -148,7 +148,9 @@ fn call_value(
             )?,
             None,
         )),
-        "framelet_analyze" => crate::review::analyze::run_with_preview(&serde_json::from_value(a.clone())?),
+        "framelet_analyze" => {
+            crate::review::analyze::run_with_preview(&serde_json::from_value(a.clone())?)
+        }
         "framelet_probe_frames" => {
             let args: crate::review::probe::Args = serde_json::from_value(a.clone())?;
             crate::review::probe::batch_with_preview(

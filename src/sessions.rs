@@ -176,6 +176,7 @@ impl Sessions {
         let c = control.clone();
         let result = Arc::new(Mutex::new(None));
         let target = result.clone();
+        let target_path = a.output.clone();
         let worker=std::thread::Builder::new().name("framelet-capture".into()).spawn(move||{
             let outcome=match crate::runtime::guard("recording.worker",||recording::run(&a,&c,||false)) {
                 Ok(stats)=>json!({"state":"completed","recording":stats}),
@@ -185,7 +186,7 @@ impl Sessions {
         })?;
         self.active = Some(Session {
             series_root: None,
-            target_path: a.output.clone(),
+            target_path,
             began: Instant::now(),
             max_wall: Duration::from_secs_f64(wall),
             id: id.clone(),

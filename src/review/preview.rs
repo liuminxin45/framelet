@@ -226,7 +226,12 @@ impl Preview {
         let (mut result, width, height, canvas) = self.render_canvas(input, count)?;
         result["contact_sheet"] = json!(output.join("contact-sheet.png"));
         let stage = crate::storage::StagedDirectory::new(output)?;
-        crate::encode::screenshot(&stage.path.join("contact-sheet.png"), width, height, &canvas)?;
+        crate::encode::screenshot(
+            &stage.path.join("contact-sheet.png"),
+            width,
+            height,
+            &canvas,
+        )?;
         crate::storage::replace_json(&stage.path.join("manifest.json"), &result)?;
         stage.publish()?;
         Ok(result)
