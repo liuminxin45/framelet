@@ -3,7 +3,7 @@
   "name": "io.github.liuminxin45/framelet",
   "title": "Framelet",
   "description": "Tiny native Windows screen recorder with keyboard/mouse/frame sync and GIF review.",
-  "version": "0.5.3",
+  "version": "0.5.4",
   "repository": {
     "url": "https://github.com/liuminxin45/framelet",
     "source": "github"
@@ -11,8 +11,8 @@
   "packages": [
     {
       "registryType": "mcpb",
-      "identifier": "https://github.com/liuminxin45/framelet/releases/download/v0.5.3/framelet-v0.5.3-windows-x64.mcpb",
-      "fileSha256": "7f3f926a8ff8002d6006157cd2bf5216e361a49cca0d2b7a7677df0edb141747",
+      "identifier": "https://github.com/liuminxin45/framelet/releases/download/v0.5.4/framelet-v0.5.4-windows-x64.mcpb",
+      "fileSha256": "8848ea5e96dc200b44ae287c33eeb616c5e51428a1acd67972297003fcb016d3",
       "transport": {
         "type": "stdio"
       }
