@@ -38,7 +38,7 @@ pub fn run(a: &Args) -> Result<Value> {
     run_with_preview(a).map(|(value, _)| value)
 }
 
-pub fn run_with_preview(a: &Args) -> Result<(Value, Option<(u32, u32, Vec<u8>)>)> {
+pub fn run_with_preview(a: &Args) -> Result<(Value, Option<crate::frames::MemoryPreview>)> {
     ensure!(
         a.start.is_finite()
             && a.start >= 0.

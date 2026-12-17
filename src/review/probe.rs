@@ -116,22 +116,13 @@ fn metadata(
     }
     Ok(value)
 }
-pub fn single(
-    input: &Path,
-    seconds: f64,
-    output: Option<&Path>,
-    options: ProbeOptions,
-) -> Result<Value> {
-    single_with_preview(input, seconds, output, false, options).map(|(value, _)| value)
-}
-
 pub fn single_with_preview(
     input: &Path,
     seconds: f64,
     output: Option<&Path>,
     include_image: bool,
     options: ProbeOptions,
-) -> Result<(Value, Option<(u32, u32, Vec<u8>)>)> {
+) -> Result<(Value, Option<crate::frames::MemoryPreview>)> {
     ensure!(
         seconds.is_finite() && (0.0..=3600.).contains(&seconds),
         "at must be 0..3600 seconds"
@@ -214,7 +205,7 @@ pub fn batch_with_preview(
     export: Export,
     find_text: Option<&str>,
     include_image: bool,
-) -> Result<(Value, Option<(u32, u32, Vec<u8>)>)> {
+) -> Result<(Value, Option<crate::frames::MemoryPreview>)> {
     if let Some(query) = find_text {
         ensure!(
             !query.trim().is_empty() && query.len() <= 256 && times.len() <= 16,

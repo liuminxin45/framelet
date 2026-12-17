@@ -538,13 +538,15 @@ impl Default for ProbeOptions {
         }
     }
 }
+pub type MemoryPreview = (u32, u32, Vec<u8>);
+
 pub fn at_with_preview(
     input: &Path,
     seconds: f64,
     output: Option<&Path>,
     include_image: bool,
     options: ProbeOptions,
-) -> Result<(serde_json::Value, Option<(u32, u32, Vec<u8>)>)> {
+) -> Result<(serde_json::Value, Option<MemoryPreview>)> {
     if crate::series::is_group(input) {
         let (file, local, start) = crate::series::locate(input, seconds)?;
         let (mut value, preview) = at_with_preview(&file, local, output, include_image, options)?;

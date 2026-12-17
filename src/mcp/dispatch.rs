@@ -22,14 +22,12 @@ fn region(a: &Value) -> Result<Option<crate::capture::Region>> {
         .transpose()
         .map_err(Into::into)
 }
-type MemoryPreview = (u32, u32, Vec<u8>);
-
 fn call_value(
     name: &str,
     a: &Value,
     paths: &crate::safety::Paths,
     sessions: &mut crate::sessions::Sessions,
-) -> Result<(Value, Option<MemoryPreview>)> {
+) -> Result<(Value, Option<crate::frames::MemoryPreview>)> {
     let cat = catalog();
     let tool = cat["tools"]
         .as_array()
