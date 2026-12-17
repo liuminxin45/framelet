@@ -16,7 +16,7 @@ r = subprocess.run([str(exe), "schema"], capture_output=True, text=True, encodin
 assert r.returncode == 0, r.stderr
 catalog = json.loads(r.stdout)
 assert catalog["schema_version"] == "4.0"
-assert len(catalog["tools"]) == 25
+assert len(catalog["tools"]) == 26
 for document in ["README.md", "README.zh-CN.md"]:
     text = (root / document).read_text(encoding="utf-8-sig")
     assert 'src="docs/images/' not in text and "(docs/images/" not in text, "Portable image links must resolve to published assets"

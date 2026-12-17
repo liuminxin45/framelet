@@ -22,12 +22,14 @@ fn region(a: &Value) -> Result<Option<crate::capture::Region>> {
         .transpose()
         .map_err(Into::into)
 }
+type MemoryPreview = (u32, u32, Vec<u8>);
+
 fn call_value(
     name: &str,
     a: &Value,
     paths: &crate::safety::Paths,
     sessions: &mut crate::sessions::Sessions,
-) -> Result<Value> {
+) -> Result<(Value, Option<MemoryPreview>)> {
     let cat = catalog();
     let tool = cat["tools"]
         .as_array()
@@ -131,16 +133,25 @@ fn call_value(
     }
     let a = &args;
     match name {
-        "framelet_prepare_demo" => crate::review::demo::run(&serde_json::from_value(a.clone())?),
-        "framelet_mark_recording" => sessions.mark(string(a,"session_id")?,serde_json::from_value(json!({"request_id":string(a,"request_id")?,"kind":string(a,"kind")?,"label":a.get("label").cloned().unwrap_or_else(||json!(""))}))?),
-        "framelet_analyze" => crate::review::analyze::run(&serde_json::from_value(a.clone())?),
+        "framelet_prepare_demo" => Ok((
+            crate::review::demo::run(&serde_json::from_value(a.clone())?)?,
+            None,
+        )),
+        "framelet_mark_recording" => Ok((
+            sessions.mark(
+                string(a, "session_id")?,
+                serde_json::from_value(json!({
+                    "request_id": string(a, "request_id")?,
+                    "kind": string(a, "kind")?,
+                    "label": a.get("label").cloned().unwrap_or_else(|| json!(""))
+                }))?,
+            )?,
+            None,
+        )),
+        "framelet_analyze" => crate::review::analyze::run_with_preview(&serde_json::from_value(a.clone())?),
         "framelet_probe_frames" => {
             let args: crate::review::probe::Args = serde_json::from_value(a.clone())?;
-            anyhow::ensure!(
-                !args.include_image || args.output.is_some(),
-                "output is required for batch image"
-            );
-            crate::review::probe::batch(
+            crate::review::probe::batch_with_preview(
                 &args.input,
                 &args.times,
                 crate::frames::ProbeOptions {
@@ -151,93 +162,137 @@ fn call_value(
                 args.output.as_deref(),
                 args.export,
                 args.find_text.as_deref(),
+                args.include_image,
             )
+        }
+        "framelet_cleanup" => {
+            let raw = a
+                .get("paths")
+                .and_then(Value::as_array)
+                .context("paths must be an array of strings")?;
+            let mut targets = Vec::with_capacity(raw.len());
+            for item in raw {
+                targets.push(
+                    item.as_str()
+                        .context("each cleanup path must be a string")?
+                        .to_owned(),
+                );
+            }
+            let include_sidecars = match a.get("include_sidecars") {
+                None => true,
+                Some(v) => v
+                    .as_bool()
+                    .ok_or_else(|| anyhow::anyhow!("include_sidecars must be boolean"))?,
+            };
+            let active = sessions.active_target();
+            Ok((
+                paths.cleanup_paths(&targets, include_sidecars, active.as_deref())?,
+                None,
+            ))
         }
         "framelet_recover" => {
             let p = Path::new(string(a, "input")?);
-            if crate::series::is_group(p) {
-                crate::series::recover(p)
+            let value = if crate::series::is_group(p) {
+                crate::series::recover(p)?
             } else {
-                crate::transaction::recover(p)
-            }
+                crate::transaction::recover(p)?
+            };
+            Ok((value, None))
         }
         "framelet_start_series" => {
             let mut result = sessions.start_series(serde_json::from_value(a.clone())?)?;
-            if let Some(selection) = window_selection { result["window_selection"] = selection; }
-            Ok(result)
-        },
-        "framelet_recording_list" => crate::series::discover(
-            paths.output_root(),
-            a["offset"].as_u64().unwrap_or(0) as usize,
-            a["limit"].as_u64().unwrap_or(16) as usize,
-        ),
-        "framelet_timeline" => crate::timeline::query(
-            Path::new(string(a, "input")?),
-            a.get("at").and_then(Value::as_f64),
-            a.get("utc_us").and_then(Value::as_u64),
-            a.get("event_id").and_then(Value::as_u64),
-            &serde_json::from_value(serde_json::Value::Object(
-                obj.iter()
-                    .filter(|(k, _)| {
-                        [
-                            "detail",
-                            "device",
-                            "event_kinds",
-                            "include_moves",
-                            "time_range",
-                            "cursor",
-                            "limit",
-                        ]
-                        .contains(&k.as_str())
-                    })
-                    .map(|(k, v)| (k.clone(), v.clone()))
-                    .collect(),
-            ))?,
-        ),
-        "framelet_context" => Ok(paths.context()),
-        "framelet_recording_status" => sessions.status(string(a, "session_id")?),
-        "framelet_pause_recording" => sessions.action(string(a, "session_id")?, "pause"),
-        "framelet_resume_recording" => sessions.action(string(a, "session_id")?, "resume"),
-        "framelet_stop_recording" => sessions.action(string(a, "session_id")?, "stop"),
-        "framelet_cancel_recording" => sessions.action(string(a, "session_id")?, "cancel"),
+            if let Some(selection) = window_selection {
+                result["window_selection"] = selection;
+            }
+            Ok((result, None))
+        }
+        "framelet_recording_list" => Ok((
+            crate::series::discover(
+                paths.output_root(),
+                a["offset"].as_u64().unwrap_or(0) as usize,
+                a["limit"].as_u64().unwrap_or(16) as usize,
+            )?,
+            None,
+        )),
+        "framelet_timeline" => Ok((
+            crate::timeline::query(
+                Path::new(string(a, "input")?),
+                a.get("at").and_then(Value::as_f64),
+                a.get("utc_us").and_then(Value::as_u64),
+                a.get("event_id").and_then(Value::as_u64),
+                &serde_json::from_value(serde_json::Value::Object(
+                    obj.iter()
+                        .filter(|(k, _)| {
+                            [
+                                "detail",
+                                "device",
+                                "event_kinds",
+                                "include_moves",
+                                "time_range",
+                                "cursor",
+                                "limit",
+                            ]
+                            .contains(&k.as_str())
+                        })
+                        .map(|(k, v)| (k.clone(), v.clone()))
+                        .collect(),
+                ))?,
+            )?,
+            None,
+        )),
+        "framelet_context" => Ok((paths.context(), None)),
+        "framelet_recording_status" => Ok((sessions.status(string(a, "session_id")?)?, None)),
+        "framelet_pause_recording" => {
+            Ok((sessions.action(string(a, "session_id")?, "pause")?, None))
+        }
+        "framelet_resume_recording" => {
+            Ok((sessions.action(string(a, "session_id")?, "resume")?, None))
+        }
+        "framelet_stop_recording" => Ok((sessions.action(string(a, "session_id")?, "stop")?, None)),
+        "framelet_cancel_recording" => {
+            Ok((sessions.action(string(a, "session_id")?, "cancel")?, None))
+        }
         "framelet_start_recording" => {
             let args: crate::recording::RecordArgs = serde_json::from_value(a.clone())?;
             let mut result = sessions.start(args)?;
-            if let Some(selection) = window_selection { result["window_selection"] = selection; }
-            Ok(result)
+            if let Some(selection) = window_selection {
+                result["window_selection"] = selection;
+            }
+            Ok((result, None))
         }
-        "framelet_doctor" => Ok(crate::recording::doctor()),
-        "framelet_monitors" => Ok(serde_json::to_value(crate::capture::monitors())?),
-        "framelet_windows" => Ok(serde_json::to_value(crate::capture::windows())?),
+        "framelet_doctor" => Ok((crate::recording::doctor(), None)),
+        "framelet_monitors" => Ok((serde_json::to_value(crate::capture::monitors())?, None)),
+        "framelet_windows" => Ok((serde_json::to_value(crate::capture::windows())?, None)),
         "framelet_shot" => {
             crate::safety::extension(Path::new(string(a, "output")?), "png")?;
-            crate::recording::shot(
-                region(a)?,
-                Path::new(string(a, "output")?),
-                a["cursor"].as_bool().unwrap_or(false),
-            )
+            Ok((
+                crate::recording::shot(
+                    region(a)?,
+                    Path::new(string(a, "output")?),
+                    a["cursor"].as_bool().unwrap_or(false),
+                )?,
+                None,
+            ))
         }
         "framelet_inspect" => {
             let p = Path::new(string(a, "input")?);
-            if crate::series::is_group(p) {
+            let value = if crate::series::is_group(p) {
                 crate::series::inspect(
                     p,
                     a["offset"].as_u64().unwrap_or(0) as usize,
                     a["limit"].as_u64().unwrap_or(16) as usize,
-                )
+                )?
             } else {
-                crate::encode::inspect(p)
-            }
+                crate::encode::inspect(p)?
+            };
+            Ok((value, None))
         }
         "framelet_frame_at" => {
             let output = a
                 .get("output")
                 .map(|_| string(a, "output").map(Path::new))
                 .transpose()?;
-            anyhow::ensure!(
-                !a["include_image"].as_bool().unwrap_or(true) || output.is_some(),
-                "output is required when include_image is true"
-            );
+            let include_image = a["include_image"].as_bool().unwrap_or(true);
             let threshold = match a.get("difference_threshold") {
                 None => 24,
                 Some(v) => v
@@ -247,10 +302,11 @@ fn call_value(
                         anyhow::anyhow!("difference_threshold must be an integer 0..255")
                     })?,
             };
-            crate::frames::at(
+            crate::frames::at_with_preview(
                 Path::new(string(a, "input")?),
                 number(a, "at", f64::NAN)?,
                 output,
+                include_image,
                 crate::frames::ProbeOptions {
                     reference: a
                         .get("reference")
@@ -264,26 +320,58 @@ fn call_value(
                 },
             )
         }
-        "framelet_extract_frames" => {
-            crate::frames::extract_value(&serde_json::from_value(a.clone())?)
-        }
-        "framelet_read_image" => Ok(json!({"input":string(a,"input")?})),
-        "framelet_edit" => Ok(serde_json::to_value(crate::encode::edit_advanced(
-            Path::new(string(a, "input")?),
-            Path::new(string(a, "output")?),
-            crate::encode::EditOptions {
-                start: number(a, "start", 0.0)?,
-                end: a.get("end").map(|_| number(a, "end", 0.0)).transpose()?,
-                speed: number(a, "speed", 1.0)?,
-                ranges: &serde_json::from_value::<Vec<crate::encode::EditRange>>(a.get("ranges").cloned().unwrap_or_else(|| json!([])))?,
-                crop: a.get("crop").map(|r| serde_json::from_value(r.clone())).transpose()?,
-                masks: &serde_json::from_value::<Vec<crate::capture::Region>>(a.get("masks").cloned().unwrap_or_else(|| json!([])))?,
-                highlight_clicks: a.get("highlight_clicks").map(|v|v.as_bool().ok_or_else(||anyhow::anyhow!("highlight_clicks must be boolean"))).transpose()?.unwrap_or(false),
-                max_bytes: a.get("max_bytes").map(|v|v.as_u64().ok_or_else(||anyhow::anyhow!("max_bytes must be a positive integer"))).transpose()?,
-                auto_compress: a["auto_compress"].as_bool().unwrap_or(false),
-                merge_identical: a.get("merge_identical").map(|v|v.as_bool().ok_or_else(||anyhow::anyhow!("merge_identical must be boolean"))).transpose()?.unwrap_or(true),
-            },
-        )?)?),
+        "framelet_extract_frames" => Ok((
+            crate::frames::extract_value(&serde_json::from_value(a.clone())?)?,
+            None,
+        )),
+        "framelet_read_image" => Ok((json!({"input":string(a,"input")?}), None)),
+        "framelet_edit" => Ok((
+            serde_json::to_value(crate::encode::edit_advanced(
+                Path::new(string(a, "input")?),
+                Path::new(string(a, "output")?),
+                crate::encode::EditOptions {
+                    start: number(a, "start", 0.0)?,
+                    end: a.get("end").map(|_| number(a, "end", 0.0)).transpose()?,
+                    speed: number(a, "speed", 1.0)?,
+                    ranges: &serde_json::from_value::<Vec<crate::encode::EditRange>>(
+                        a.get("ranges").cloned().unwrap_or_else(|| json!([])),
+                    )?,
+                    crop: a
+                        .get("crop")
+                        .map(|r| serde_json::from_value(r.clone()))
+                        .transpose()?,
+                    masks: &serde_json::from_value::<Vec<crate::capture::Region>>(
+                        a.get("masks").cloned().unwrap_or_else(|| json!([])),
+                    )?,
+                    highlight_clicks: a
+                        .get("highlight_clicks")
+                        .map(|v| {
+                            v.as_bool()
+                                .ok_or_else(|| anyhow::anyhow!("highlight_clicks must be boolean"))
+                        })
+                        .transpose()?
+                        .unwrap_or(false),
+                    max_bytes: a
+                        .get("max_bytes")
+                        .map(|v| {
+                            v.as_u64().ok_or_else(|| {
+                                anyhow::anyhow!("max_bytes must be a positive integer")
+                            })
+                        })
+                        .transpose()?,
+                    auto_compress: a["auto_compress"].as_bool().unwrap_or(false),
+                    merge_identical: a
+                        .get("merge_identical")
+                        .map(|v| {
+                            v.as_bool()
+                                .ok_or_else(|| anyhow::anyhow!("merge_identical must be boolean"))
+                        })
+                        .transpose()?
+                        .unwrap_or(true),
+                },
+            )?)?,
+            None,
+        )),
         _ => anyhow::bail!("unknown tool"),
     }
 }
@@ -293,7 +381,7 @@ pub(super) fn call(
     paths: &crate::safety::Paths,
     sessions: &mut crate::sessions::Sessions,
 ) -> Result<Value> {
-    let mut value = call_value(name, a, paths, sessions)?;
+    let (mut value, memory_image) = call_value(name, a, paths, sessions)?;
     let image_path = match name {
         "framelet_probe_frames" | "framelet_analyze"
             if a["include_image"].as_bool().unwrap_or(false) =>
@@ -310,7 +398,17 @@ pub(super) fn call(
     }
     .map(str::to_owned);
     let mut content = Vec::new();
-    if let Some(path) = image_path {
+    if let Some((w, h, rgb)) = memory_image {
+        match crate::frames::preview_rgb(&rgb, w, h, 960) {
+            Ok((meta, png)) => {
+                value["preview"] = meta;
+                content.push(json!({"type":"image","mimeType":"image/png","data":base64::engine::general_purpose::STANDARD.encode(png)}));
+            }
+            Err(error) => {
+                value["preview_error"] = json!(error.to_string());
+            }
+        }
+    } else if let Some(path) = image_path {
         match crate::frames::preview_png(Path::new(&path), 960) {
             Ok((meta, png)) => {
                 if name == "framelet_read_image" {

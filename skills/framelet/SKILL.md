@@ -30,7 +30,7 @@ If an operation fails, inspect its structured failure and already saved artifact
 
 ## Review efficiently
 
-Query action events before requesting many pictures. Analyze unknown or repeated motion once for candidate intervals; batch uncertain timestamps through `framelet_probe_frames`. Default intermediate probes to numeric output. Request a contact sheet or selected images when visual judgment is needed, and check opening/closing context before editing. Candidate changes are not semantic highlights. Human-facing demos require the demo quality/trim workflow plus opening/action/closing visual review before delivery; raw capture success alone is insufficient.
+Query action events before requesting many pictures. Analyze unknown or repeated motion once for candidate intervals; batch uncertain timestamps through `framelet_probe_frames`. Default intermediate probes to numeric output, and prefer omitting `output` with `include_image:true` for ephemeral in-memory previews instead of writing disposable PNGs to disk. Request a contact sheet or selected images when visual judgment is needed, and check opening/closing context before editing. Candidate changes are not semantic highlights. Human-facing demos require the demo quality/trim workflow plus opening/action/closing visual review before delivery; raw capture success alone is insufficient.
 
 GIF frame index is not elapsed seconds or necessarily one capture sample: identical images may share one long hold. Probe playback timestamps for time-based review. One probe per second is not frame-by-frame review; for transient checks inspect relevant encoded frames and actual timeline sample times and gaps. Set `merge_identical:false` when recording and again when editing if separate identical encoded images are needed; this cannot recover missed samples and editing can change boundaries.
 
@@ -39,3 +39,7 @@ Preserve original event/sample identities when reporting tests. State requested 
 No observed system input does not mean no UI operation occurred; inspect the pictures for visual behavior, and require matching events only when verifying system input traces.
 
 Return the saved artifact paths, what was exercised or shown, verification evidence and material limitations. Honor the user's requested format; do not claim a UI action or new recording when only existing media was analyzed.
+
+## Artifact hygiene and cleanup / 产物精简与中间缓存清理
+
+Keep only truly useful, compact final deliverables. Trim redundant waiting with `framelet_edit` or `framelet_prepare_demo` and bound deliverable size (`max_bytes` + `auto_compress:true` when appropriate). After visually approving the final artifact, call `framelet_cleanup` to remove intermediate raw recordings (with sidecars), extracted frame directories, temporary contact sheets, and discardable screenshots inside `output_root` unless the user explicitly requested retaining raw traces.

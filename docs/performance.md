@@ -1,8 +1,8 @@
 # Fast AI recording and review / 高效 AI 录制与分析
 
-The current catalog is **4.0**, MCP protocol **2025-11-25**, with **25 tools**. Use the installed executable's catalog as the contract. The portable tool still needs no extra runtime. This document describes implemented services; the separate fidelity-preset proposal is not implied to be shipped.
+The current catalog is **4.0**, MCP protocol **2025-11-25**, with **26 tools**. Use the installed executable's catalog as the contract. The portable tool still needs no extra runtime. This document describes implemented services; the separate fidelity-preset proposal is not implied to be shipped.
 
-当前版本提供 25 个工具。运行无需 Python、Node、FFmpeg 或模型运行时；这些仍只是开发测试工具。以实际安装 EXE 的目录为准，本文不代表历史 Release 已被替换，也不代表清晰度四预设已实施。
+当前版本提供 26 个工具。运行无需 Python、Node、FFmpeg 或模型运行时；这些仍只是开发测试工具。以实际安装 EXE 的目录为准，本文不代表历史 Release 已被替换，也不代表清晰度四预设已实施。
 
 ## Recording with fewer model turns / 减少录制过程的模型往返
 
@@ -63,7 +63,7 @@ framelet timeline demo.gif --event-kind 513 --detail full
 {"name":"framelet_probe_frames","arguments":{"input":"demo.gif","times":[0,2,4.5],"output":"review","export":"sheet","include_image":true}}
 ```
 
-Optional output is an atomically published directory. `export:sheet` is the default: manifest plus contact-sheet.png, without full-size per-frame PNGs. `export:frames` adds PNG references. Images are sent only with include_image:true; output is then required. Group probes are numeric; choose a part for image export. The existing group overview also batches selected times by segment, builds its sheet directly from decoded pixels and exposes decode-pass counts. Failed exports do not publish a misleading finished directory or replace an existing output.
+Optional output is an atomically published directory. `export:sheet` is the default: manifest plus contact-sheet.png, without full-size per-frame PNGs. `export:frames` adds PNG references. Images are sent only with `include_image:true`; `output` may be omitted for an ephemeral in-memory contact sheet (zero disk writes), or supplied to write PNGs to disk. Group probes are numeric; choose a part for image export. The existing group overview also batches selected times by segment, builds its sheet directly from decoded pixels and exposes decode-pass counts. Failed exports do not publish a misleading finished directory or replace an existing output.
 
 默认输出只写联系表与 manifest；frames 模式另写全尺寸 PNG。组级探针按分段分别遍历，数字结果仍可全局定位；图像导出选择具体分段。frame_at 继续作为单点操作，经过内容校验的重复点和参考图可复用有界缓存。
 
@@ -77,7 +77,11 @@ CLI `--times` accepts spaces or commas, e.g. `--times 0,2,4.5`. / CLI 时间点�
 
 `framelet_analyze` / `framelet analyze` combines 16-pixel spatial change with mapped input actions, producing padded merged playback intervals. It detects a recorded small transient even when a 32×18 nearest thumbnail would miss it. Static long frame holds do not automatically become long motion intervals. Repeated/reversed actions need no monotonic predicate. A visual change is not a semantic highlight, and a click time is not its UI response time.
 
-空间变化与输入动作共同产生候选区间，最多返回 32 个区间和有界候选列表，并显式标记截断。默认不送图；指定 output 后可生成联系表。start/end 选择分析窗口。组级窗口最多覆盖 16 个已提交分段，累计合成预算为 2 gigapixels；图像导出选择具体分段。
+空间变化与输入动作共同产生候选区间，最多返回 32 个区间和有界候选列表，并显式标记截断。默认不送图；设 `include_image:true`（可省略 `output` 仅返回纯内存联系表，或传 `output` 落盘导出）即可查看缩略图。start/end 选择分析窗口。组级窗口最多覆盖 16 个已提交分段，累计合成预算为 2 gigapixels；图像导出选择具体分段。
+
+## Artifact hygiene / 产物精简与清理
+
+Prefer numeric review and zero-disk memory previews (`include_image:true` without `output`). Trim and compress the final deliverable (`framelet_edit` / `framelet_prepare_demo`, optionally with `max_bytes` and `auto_compress:true`). Once the final compact artifact is visually approved, delete intermediate raw recordings, `.timeline.json`/`.capture.json` sidecars, extracted frame directories, and temporary PNGs via `framelet_cleanup` unless raw traces were explicitly requested.
 
 ```json
 {"name":"framelet_analyze","arguments":{"input":"demo.gif"}}

@@ -46,7 +46,7 @@ fn build() -> Value {
         .find(|t| t["name"] == "framelet_shot")
         .unwrap()["inputSchema"]["properties"]["full_screen"] =
         json!({"type":"boolean","default":false});
-    list.push(json!({"name":"framelet_frame_at","description":"Probe one GIF playback timestamp. By default return a composited PNG and image block (output required). For efficient bisection use reference PNG + compare_region + include_image:false; output may then be omitted, returning numeric region difference and frame interval without writing PNG or sending an image. Cache intervals to skip repeated frames. GIF decoding is still sequential. Not semantic highlight detection.","inputSchema":{"type":"object","properties":{"input":{"type":"string"},"at":{"type":"number","minimum":0,"maximum":3600},"output":{"type":"string"},"reference":{"type":"string"},"compare_region":region,"difference_threshold":{"type":"integer","minimum":0,"maximum":255,"default":24},"include_image":{"type":"boolean","default":true}},"required":["input","at"],"additionalProperties":false}}));
+    list.push(json!({"name":"framelet_frame_at","description":"Probe one GIF playback timestamp. By default returns an image block; omit output with include_image:true for a zero-disk in-memory preview, or pass output to export PNG. For bisection use reference PNG + compare_region + include_image:false without output. Cache intervals to skip repeated frames. GIF decoding is sequential. Not semantic highlight detection.","inputSchema":{"type":"object","properties":{"input":{"type":"string"},"at":{"type":"number","minimum":0,"maximum":3600},"output":{"type":"string"},"reference":{"type":"string"},"compare_region":region,"difference_threshold":{"type":"integer","minimum":0,"maximum":255,"default":24},"include_image":{"type":"boolean","default":true}},"required":["input","at"],"additionalProperties":false}}));
     list.push(json!({"name":"framelet_context","description":"Discover executable path, working directory, allowed output/read roots and the recommended recording workflow/FPS presets. Call first; relative paths resolve under output_root.","inputSchema":{"type":"object","properties":{},"additionalProperties":false}}));
     for (name, description) in [
         (
@@ -129,7 +129,7 @@ fn build() -> Value {
     list.iter_mut()
         .find(|t| t["name"] == "framelet_frame_at")
         .unwrap()["inputSchema"]["properties"]["at"]["maximum"] = json!(86400);
-    list.push(json!({"name":"framelet_probe_frames","description":"Probe 1..64 playback timestamps in one forward decode per segment. Numeric by default; optional output exports PNG references atomically. Order and duplicate timestamps are preserved. Optional stable-region comparison; no automatic image blocks.","inputSchema":{"type":"object","properties":{"find_text":{"type":"string","minLength":1,"maxLength":256,"description":"Literal case-insensitive Windows OCR search over up to 16 requested timestamps only; returns text_match without exposing OCR text."},"input":{"type":"string"},"times":{"type":"array","minItems":1,"maxItems":64,"items":{"type":"number","minimum":0,"maximum":86400}},"output":{"type":"string"},"reference":{"type":"string"},"compare_region":region,"difference_threshold":{"type":"integer","minimum":0,"maximum":255,"default":24}},"required":["input","times"],"additionalProperties":false}}));
+    list.push(json!({"name":"framelet_probe_frames","description":"Probe 1..64 playback timestamps in one forward decode per segment. Numeric by default; omit output with include_image:true for an ephemeral in-memory contact sheet, or pass output to export PNGs/contact sheet atomically. Order and duplicate timestamps are preserved. Optional stable-region comparison.","inputSchema":{"type":"object","properties":{"find_text":{"type":"string","minLength":1,"maxLength":256,"description":"Literal case-insensitive Windows OCR search over up to 16 requested timestamps only; returns text_match without exposing OCR text."},"input":{"type":"string"},"times":{"type":"array","minItems":1,"maxItems":64,"items":{"type":"number","minimum":0,"maximum":86400}},"output":{"type":"string"},"reference":{"type":"string"},"compare_region":region,"difference_threshold":{"type":"integer","minimum":0,"maximum":255,"default":24}},"required":["input","times"],"additionalProperties":false}}));
     let properties = list
         .iter_mut()
         .find(|t| t["name"] == "framelet_probe_frames")
@@ -137,7 +137,7 @@ fn build() -> Value {
         .as_object_mut()
         .unwrap();
     properties.extend(json!({"export":{"type":"string","enum":["sheet","frames"],"default":"sheet"},"include_image":{"type":"boolean","default":false}}).as_object().unwrap().clone());
-    list.push(json!({"name":"framelet_analyze","description":"One bounded visual/input analysis returns quality (holds, action-window sampling, markers, trim suggestion), padded action intervals and transient-aware candidates. Detects spatial changes, not semantic importance. Numeric by default. Optional output writes a contact sheet; set include_image:true to send it. Review boundaries before edit. Group windows cover at most 16 parts/2 gigapixels; choose a part for image export.","inputSchema":{"type":"object","properties":{"input":{"type":"string"},"output":{"type":"string"},"start":{"type":"number","minimum":0,"default":0},"end":{"type":"number","exclusiveMinimum":0},"min_change":{"type":"number","minimum":0,"maximum":1,"default":0.04},"padding":{"type":"number","minimum":0,"maximum":5,"default":0.25},"count":{"type":"integer","minimum":1,"maximum":16,"default":6},"include_image":{"type":"boolean","default":false}},"required":["input"],"additionalProperties":false}}));
+    list.push(json!({"name":"framelet_analyze","description":"One bounded visual/input analysis returns quality (holds, action-window sampling, markers, trim suggestion), padded action intervals and transient-aware candidates. Detects spatial changes, not semantic importance. Numeric by default. Set include_image:true without output for an ephemeral in-memory contact sheet, or pass output to write PNG files. Group windows cover at most 16 parts/2 gigapixels; choose a part for image export.","inputSchema":{"type":"object","properties":{"input":{"type":"string"},"output":{"type":"string"},"start":{"type":"number","minimum":0,"default":0},"end":{"type":"number","exclusiveMinimum":0},"min_change":{"type":"number","minimum":0,"maximum":1,"default":0.04},"padding":{"type":"number","minimum":0,"maximum":5,"default":0.25},"count":{"type":"integer","minimum":1,"maximum":16,"default":6},"include_image":{"type":"boolean","default":false}},"required":["input"],"additionalProperties":false}}));
     let properties = list
         .iter_mut()
         .find(|t| t["name"] == "framelet_timeline")
@@ -148,6 +148,7 @@ fn build() -> Value {
     list.push(json!({"name":"framelet_wait_recording","description":"Wait for ready or terminal without blocking stop/cancel/status or running analysis. Returns current state after at most timeout_ms. A wait timeout/cancellation does not change recording state. Client can await once instead of asking the model to poll.","inputSchema":{"type":"object","properties":{"session_id":{"type":"string","maxLength":80},"until":{"type":"string","enum":["ready","terminal"],"default":"terminal"},"timeout_ms":{"type":"integer","minimum":1,"maximum":30000,"default":10000}},"required":["session_id"],"additionalProperties":false}}));
     list.push(json!({"name":"framelet_mark_recording","description":"Queue a non-invasive begin/end/point intent anchor during a ready unpaused recording. Never injects mouse/keyboard input. request_id is idempotent; inspect recording_status.markers for native recorded acknowledgement before treating it as an anchor. 64 markers/recording, at most 8 outstanding. Stop or disconnect may leave an unconfirmed marker; inspect the saved timeline.","inputSchema":{"type":"object","properties":{"session_id":{"type":"string","maxLength":80},"request_id":{"type":"string","minLength":1,"maxLength":80},"kind":{"type":"string","enum":["begin","end","point"]},"label":{"type":"string","maxLength":80}},"required":["session_id","request_id","kind"],"additionalProperties":false}}));
     list.push(json!({"name":"framelet_prepare_demo","description":"Analyze and trim a separate demo candidate with original timing and identity preserved. Uses complete explicit markers, otherwise action/visual intervals with opening/closing context. Does not remove internal waits or approve semantics. Review the returned candidate before publication. Raw input stays intact; output must not exist. Provide both start/end to select a reviewed explicit range. Choose one committed part for series.","inputSchema":{"type":"object","properties":{"input":{"type":"string"},"output":{"type":"string"},"start":{"type":"number","minimum":0},"end":{"type":"number","exclusiveMinimum":0}},"required":["input","output"],"additionalProperties":false}}));
+    list.push(json!({"name":"framelet_cleanup","description":"Delete intermediate capture files or extraction directories inside output_root (refuses active recordings, pending transactions, symlinks and output_root itself). When include_sidecars is true, deleting a .gif also removes its adjacent .timeline.json and .capture.json. Use after visually approving a compact final deliverable so only small useful artifacts remain.","inputSchema":{"type":"object","properties":{"paths":{"type":"array","minItems":1,"maxItems":64,"items":{"type":"string","minLength":1,"maxLength":1024}},"include_sidecars":{"type":"boolean","default":true}},"required":["paths"],"additionalProperties":false}}));
     for tool in list.iter_mut() {
         let name = tool["name"].as_str().unwrap_or("");
         let readonly = matches!(
@@ -172,7 +173,7 @@ fn build() -> Value {
                     | "framelet_resume_recording"
                     | "framelet_mark_recording"
             );
-        let destructive = name == "framelet_cancel_recording";
+        let destructive = matches!(name, "framelet_cancel_recording" | "framelet_cleanup");
         tool["annotations"] = json!({"readOnlyHint":readonly,"idempotentHint":idempotent,"destructiveHint":destructive,"openWorldHint":false});
         tool["outputSchema"] = json!({"type":"object","properties":{"ok":{"type":"boolean"},"result":{},"failure":{"type":"object"},"performance":{"type":"object"}},"required":["ok"],"additionalProperties":false,"oneOf":[{"properties":{"ok":{"const":true}},"required":["result"]},{"properties":{"ok":{"const":false}},"required":["failure"]}]});
     }
@@ -183,13 +184,13 @@ fn build() -> Value {
 mod tests {
     use super::*;
     #[test]
-    fn catalog_matches_4_0_25_tool_contract() {
+    fn catalog_matches_4_0_26_tool_contract() {
         let cat = catalog();
         assert_eq!(cat["schema_version"], "4.0");
         let tools = cat["tools"].as_array().unwrap();
-        assert_eq!(tools.len(), 25);
+        assert_eq!(tools.len(), 26);
         let names: std::collections::BTreeSet<_> =
             tools.iter().filter_map(|t| t["name"].as_str()).collect();
-        assert_eq!(names.len(), 25);
+        assert_eq!(names.len(), 26);
     }
 }

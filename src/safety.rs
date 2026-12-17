@@ -61,7 +61,8 @@ impl Paths {
             "guide":"docs/agent-guide.md"
         },"workflow":"cache context/catalog -> choose region -> start_recording -> wait_recording ready -> operate UI -> stop_recording -> wait_recording terminal -> analyze -> batch probe uncertain boundaries -> edit and verify","editing_recipe":{"algorithm":"stable-region difference + bisection + frame-interval cache","steps":["inspect duration; identify a single action or extract 4-6 overview frames first","save opening and closing frame_at PNG anchors; select a stable image region that reflects page position","probe midpoint with reference, compare_region, include_image:false; omit output to avoid PNG writes","use comparison.changed_fraction for the boundary predicate; pixel threshold defaults to 24 but tune for content","reuse [timestamp_ms,timestamp_ms+duration_ms) and frame_index to skip repeated queries","stop near 200-500 ms uncertainty; visually confirm boundary images; trim with context and verify 3-4 final frames"],"assumption":"single monotonic action with stable endpoint regions; not semantic importance","decoder_note":"GIF prefix decoding remains sequential; this reduces model images, PNG writes and repeated probes"},"path_policy":"relative paths resolve under output_root; outputs and reads must stay inside configured roots"});
         value["demo_workflow"] = json!({"default_fps":30,"marker_tool":"framelet_mark_recording","marker_limit":64,"marker_ack":"recording_status.markers state=recorded; actual worker UTC/monotonic time and shared observation ID","prepare_tool":"framelet_prepare_demo","quality":"framelet_analyze.result.quality; saved is not approved","guide":"docs/demo-workflow.md","steps":["prepare app and plan before capture","start and await ready","operate real business inputs; optional non-invasive markers, never synthetic anchor clicks","stop immediately after intended result settles; await terminal","analyze once or prepare_demo for a separate candidate","batch-probe opening, each main action and closing; visually review before publication"],"failure":"preserve raw and already published candidates; inspect terminal markers, warnings and pending recovery; never retry UI input automatically"});
-        value["efficient_review"] = json!({"catalog_version":"4.0","tools":25,"wait_tool":"framelet_wait_recording","analyze_tool":"framelet_analyze","batch_tool":"framelet_probe_frames","timeline_defaults":{"detail":"summary","include_moves":false,"limit":8},"result_contract":"short text plus structuredContent; images only where requested","analysis_queue":{"active":1,"queued":2,"deadline_seconds":120},"cache":{"entries":8,"estimated_budget_mib":64,"fresh_seconds":300,"identity":"leased content SHA-256; never mtime alone"},"guide":"docs/performance.md"});
+        value["efficient_review"] = json!({"catalog_version":"4.0","tools":26,"wait_tool":"framelet_wait_recording","analyze_tool":"framelet_analyze","batch_tool":"framelet_probe_frames","cleanup_tool":"framelet_cleanup","timeline_defaults":{"detail":"summary","include_moves":false,"limit":8},"result_contract":"short text plus structuredContent; images only where requested","analysis_queue":{"active":1,"queued":2,"deadline_seconds":120},"cache":{"entries":8,"estimated_budget_mib":64,"fresh_seconds":300,"identity":"leased content SHA-256; never mtime alone"},"guide":"docs/performance.md"});
+        value["artifact_hygiene"] = json!({"cleanup_tool":"framelet_cleanup","memory_preview_tools":["framelet_analyze","framelet_probe_frames","framelet_frame_at"],"policy":"Prefer numeric probes or omitting output with include_image:true for ephemeral in-memory previews. Trim and compress final deliverables (use edit/prepare_demo with max_bytes + auto_compress when appropriate). After visually approving the final compact deliverable, clean up intermediate raw recordings, extracted frame directories, and temporary PNGs via framelet_cleanup unless the user explicitly requested keeping raw traces."});
         value["editing_features"] = json!({"tool":"framelet_edit","options":["ranges","crop","masks","highlight_clicks","max_bytes"],"coordinates":"crop and masks use source GIF pixels","window_handle":"fixed desktop rectangle, may be obscured or move","guide":"skills/framelet/references/editing.md"});
         value["frame_review"] = json!({"default_merge_identical":true,"record_and_edit_option":"merge_identical:false preserves consecutive identical encoded images; CLI --merge-identical false","review":"GIF frame index is not seconds or necessarily a capture sample. Probe playback timestamps for time-based review. One image per second is not frame-by-frame verification; use actual timeline sample times and inspect relevant encoded frames for transient changes.","limits":"Sampling gaps cannot be reconstructed; GIF quantization and centisecond delays still apply. Editing can change frame boundaries. Keep the original and inspect recorded capture intervals.","guide":"docs/timeline.md"});
         value["max_recording_seconds_scope"] =
@@ -84,42 +85,7 @@ impl Paths {
         }
     }
     pub fn resolve(&self, value: &str, output: bool) -> Result<PathBuf> {
-        // canonicalize() returns extended DOS paths. Accept our own returned file paths,
-        // but never extended UNC/device namespaces such as GLOBALROOT.
-        let value = value
-            .strip_prefix(r"\\?\")
-            .filter(|s| {
-                let b = s.as_bytes();
-                b.len() >= 3 && b[0].is_ascii_alphabetic() && b[1] == b':' && b[2] == b'\\'
-            })
-            .unwrap_or(value);
-        ensure!(
-            !value.is_empty() && value.len() <= 1024,
-            "path must be 1..1024 characters"
-        );
-        let p = Path::new(value);
-        // Reject network/device paths and alternate data streams, even before canonicalization.
-        ensure!(
-            !value.starts_with(['\\', '/']),
-            "UNC, device and root-relative paths are not supported"
-        );
-        for c in p.components() {
-            ensure!(
-                !matches!(c, Component::ParentDir),
-                "parent traversal is not allowed"
-            );
-            if let Component::Normal(s) = c {
-                let s = s.to_string_lossy();
-                ensure!(
-                    !s.contains(':') && !s.ends_with([' ', '.']),
-                    "invalid Windows path component"
-                );
-                ensure!(
-                    !is_reserved_windows_name(&s),
-                    "reserved Windows device name"
-                );
-            }
-        }
+        let p = validate_lexical_path(value)?;
         let joined = if p.is_absolute() {
             p.to_owned()
         } else {
@@ -151,6 +117,194 @@ impl Paths {
         );
         Ok(resolved)
     }
+    pub fn cleanup_target(&self, value: &str) -> Result<PathBuf> {
+        let p = validate_lexical_path(value)?;
+        let joined = if p.is_absolute() {
+            p.to_owned()
+        } else {
+            self.root.join(p)
+        };
+        let meta = std::fs::symlink_metadata(&joined)
+            .with_context(|| format!("cleanup target not found: {}", joined.display()))?;
+        ensure!(
+            !is_reparse_or_symlink(&meta),
+            "cleanup refuses symlinks or reparse points"
+        );
+        let resolved = joined.canonicalize().context("cleanup target must exist")?;
+        ensure!(
+            resolved.starts_with(&self.root) && resolved != self.root,
+            "cleanup targets must stay inside output_root and cannot remove output_root"
+        );
+        Ok(resolved)
+    }
+    pub fn cleanup_paths(
+        &self,
+        raw_paths: &[String],
+        include_sidecars: bool,
+        active_target: Option<&Path>,
+    ) -> Result<Value> {
+        ensure!(
+            !raw_paths.is_empty() && raw_paths.len() <= 64,
+            "paths must contain 1..64 entries"
+        );
+        let active_canonical = active_target.map(|p| {
+            let joined = if p.is_absolute() {
+                p.to_path_buf()
+            } else {
+                self.root.join(p)
+            };
+            joined.canonicalize().unwrap_or(joined)
+        });
+        let mut resolved_targets = Vec::new();
+        let mut seen = std::collections::BTreeSet::new();
+        for raw in raw_paths {
+            let resolved = self.cleanup_target(raw)?;
+            if let Some(active) = active_canonical.as_deref() {
+                ensure!(
+                    resolved != active
+                        && !resolved.starts_with(active)
+                        && !active.starts_with(&resolved),
+                    "cannot delete path while recording is active"
+                );
+            }
+            if resolved.extension().is_some_and(|e| e.eq_ignore_ascii_case("gif"))
+                && crate::transaction::pending(&resolved).try_exists()?
+            {
+                anyhow::bail!(
+                    "cannot delete GIF with pending transaction; recover or cancel first"
+                );
+            }
+            if seen.insert(resolved.clone()) {
+                resolved_targets.push(resolved);
+            }
+        }
+        let mut deleted = Vec::<PathBuf>::new();
+        let mut reclaimed_bytes = 0u64;
+        for target in resolved_targets {
+            if !target.try_exists()? {
+                continue;
+            }
+            let meta = std::fs::symlink_metadata(&target)?;
+            ensure!(
+                !is_reparse_or_symlink(&meta),
+                "cleanup refuses symlinks or reparse points"
+            );
+            if meta.is_dir() {
+                reclaimed_bytes = reclaimed_bytes.saturating_add(dir_bytes_no_reparse(&target)?);
+                std::fs::remove_dir_all(&target)?;
+                deleted.push(target);
+                continue;
+            }
+            reclaimed_bytes = reclaimed_bytes.saturating_add(meta.len());
+            std::fs::remove_file(&target)?;
+            deleted.push(target.clone());
+            if include_sidecars
+                && target
+                    .extension()
+                    .is_some_and(|e| e.eq_ignore_ascii_case("gif"))
+            {
+                for sidecar in [
+                    crate::timeline::sidecar_path(&target),
+                    crate::transaction::manifest(&target),
+                ] {
+                    if !sidecar.try_exists()? {
+                        continue;
+                    }
+                    let side_meta = std::fs::symlink_metadata(&sidecar)?;
+                    if is_reparse_or_symlink(&side_meta) || side_meta.is_dir() {
+                        continue;
+                    }
+                    let side_canon = sidecar.canonicalize()?;
+                    if side_canon.starts_with(&self.root) && side_canon != self.root {
+                        reclaimed_bytes = reclaimed_bytes.saturating_add(side_meta.len());
+                        std::fs::remove_file(&side_canon)?;
+                        deleted.push(side_canon);
+                    }
+                }
+            }
+        }
+        Ok(json!({
+            "deleted": deleted,
+            "reclaimed_bytes": reclaimed_bytes,
+            "include_sidecars": include_sidecars
+        }))
+    }
+}
+
+fn validate_lexical_path(value: &str) -> Result<&Path> {
+    // canonicalize() returns extended DOS paths. Accept our own returned file paths,
+    // but never extended UNC/device namespaces such as GLOBALROOT.
+    let value = value
+        .strip_prefix(r"\\?\")
+        .filter(|s| {
+            let b = s.as_bytes();
+            b.len() >= 3 && b[0].is_ascii_alphabetic() && b[1] == b':' && b[2] == b'\\'
+        })
+        .unwrap_or(value);
+    ensure!(
+        !value.is_empty() && value.len() <= 1024,
+        "path must be 1..1024 characters"
+    );
+    let p = Path::new(value);
+    // Reject network/device paths and alternate data streams, even before canonicalization.
+    ensure!(
+        !value.starts_with(['\\', '/']),
+        "UNC, device and root-relative paths are not supported"
+    );
+    for c in p.components() {
+        ensure!(
+            !matches!(c, Component::ParentDir),
+            "parent traversal is not allowed"
+        );
+        if let Component::Normal(s) = c {
+            let s = s.to_string_lossy();
+            ensure!(
+                !s.contains(':') && !s.ends_with([' ', '.']),
+                "invalid Windows path component"
+            );
+            ensure!(
+                !is_reserved_windows_name(&s),
+                "reserved Windows device name"
+            );
+        }
+    }
+    Ok(p)
+}
+
+fn is_reparse_or_symlink(meta: &std::fs::Metadata) -> bool {
+    if meta.file_type().is_symlink() {
+        return true;
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+        if meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+            return true;
+        }
+    }
+    false
+}
+
+fn dir_bytes_no_reparse(dir: &Path) -> Result<u64> {
+    let mut total = 0u64;
+    let mut stack = vec![dir.to_path_buf()];
+    while let Some(current) = stack.pop() {
+        for entry in std::fs::read_dir(&current)? {
+            let entry = entry?;
+            let meta = std::fs::symlink_metadata(entry.path())?;
+            ensure!(
+                !is_reparse_or_symlink(&meta),
+                "cleanup refuses directories containing symlinks or reparse points"
+            );
+            if meta.is_dir() {
+                stack.push(entry.path());
+            } else {
+                total = total.saturating_add(meta.len());
+            }
+        }
+    }
+    Ok(total)
 }
 
 pub fn is_reserved_windows_name(component: &str) -> bool {
@@ -204,5 +358,41 @@ mod tests {
         for name in ["normal.gif", "console.gif", "com10.gif"] {
             assert!(!is_reserved_windows_name(name), "{name}");
         }
+    }
+
+    #[test]
+    fn cleanup_paths_removes_gif_with_sidecars_and_blocks_escapes() {
+        let root =
+            std::env::temp_dir().join(format!("framelet-cleanup-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let canonical_root = root.canonicalize().unwrap();
+        let paths = Paths {
+            root: canonical_root.clone(),
+            reads: vec![canonical_root.clone()],
+        };
+        let gif = canonical_root.join("raw.gif");
+        let timeline = crate::timeline::sidecar_path(&gif);
+        let manifest = crate::transaction::manifest(&gif);
+        let extract_dir = canonical_root.join("frames");
+        std::fs::create_dir_all(&extract_dir).unwrap();
+        std::fs::write(&gif, b"GIF89a-raw").unwrap();
+        std::fs::write(&timeline, b"{}").unwrap();
+        std::fs::write(&manifest, b"{}").unwrap();
+        std::fs::write(extract_dir.join("contact-sheet.png"), b"png").unwrap();
+
+        assert!(paths.cleanup_target(".").is_err());
+        assert!(paths.cleanup_target("../outside.gif").is_err());
+        assert!(paths.cleanup_paths(&["raw.gif".into()], true, Some(&gif)).is_err());
+
+        let result = paths
+            .cleanup_paths(&["raw.gif".into(), "frames".into()], true, None)
+            .unwrap();
+        assert!(!gif.exists());
+        assert!(!timeline.exists());
+        assert!(!manifest.exists());
+        assert!(!extract_dir.exists());
+        assert!(result["reclaimed_bytes"].as_u64().unwrap() > 0);
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

@@ -35,6 +35,10 @@ fn count() -> usize {
     6
 }
 pub fn run(a: &Args) -> Result<Value> {
+    run_with_preview(a).map(|(value, _)| value)
+}
+
+pub fn run_with_preview(a: &Args) -> Result<(Value, Option<(u32, u32, Vec<u8>)>)> {
     ensure!(
         a.start.is_finite()
             && a.start >= 0.
@@ -46,12 +50,8 @@ pub fn run(a: &Args) -> Result<Value> {
             && (1..=16).contains(&a.count),
         "invalid analysis time/threshold/padding/count"
     );
-    ensure!(
-        !a.include_image || a.output.is_some(),
-        "output is required for analysis image"
-    );
     if crate::series::is_group(&a.input) {
-        return group(a);
+        return group(a).map(|value| (value, None));
     }
     let _input_lease = crate::file_guard::Lease::input(&a.input)?;
     let mut visual = super::visual::Visual::default();
@@ -70,10 +70,8 @@ pub fn run(a: &Args) -> Result<Value> {
         end > begin,
         "analysis window is below millisecond precision"
     );
-    let mut preview = a
-        .output
-        .as_ref()
-        .map(|_| super::preview::Preview::default());
+    let mut preview =
+        (a.output.is_some() || a.include_image).then(super::preview::Preview::default);
     let work = crate::frames::scan(
         &a.input,
         // The containing/preceding frame seeds the first in-window difference.
@@ -182,6 +180,7 @@ pub fn run(a: &Args) -> Result<Value> {
     peaks.sort_by_key(|p| p.1);
     let peaks: Vec<Value> = peaks.into_iter().map(|p| p.2).collect();
     let mut result = json!({"input":a.input.canonicalize()?,"analyzed_start_ms":begin,"analyzed_end_ms":effective_end,"ranges":ranges,"range_count":matched_ranges,"truncated":matched_ranges>32,"changed_frames":changes,"input_actions":input_actions,"candidates":peaks,"candidates_truncated":changes>a.count as u64*2,"semantic_analysis":false,"algorithm":"16px spatial change + input actions + padded merged intervals","warnings":trace_warnings,"work":work,"next":"Review candidate boundaries, then edit the chosen interval; input time is not visual response time."});
+    let mut memory_image = None;
     if let Some(output) = &a.output {
         let mut preview = preview.context("analysis preview missing")?;
         preview.finish(visual.current_rgb())?;
@@ -191,10 +190,19 @@ pub fn run(a: &Args) -> Result<Value> {
         result["output"] = json!(output);
         result["preview_work"] = preview["work"].clone();
         result["preview_selection"] = preview["selection"].clone();
+    } else if a.include_image {
+        let mut preview = preview.context("analysis preview missing")?;
+        preview.finish(visual.current_rgb())?;
+        let (preview, w, h, canvas) = preview.render_memory(&a.input, a.count)?;
+        result["review_frames"] = preview["frames"].clone();
+        result["preview_work"] = preview["work"].clone();
+        result["preview_selection"] = preview["selection"].clone();
+        result["ephemeral_preview"] = json!(true);
+        memory_image = Some((w, h, canvas));
     }
     result["decode_passes"] = json!(1);
     result["quality"] = quality;
-    Ok(result)
+    Ok((result, memory_image))
 }
 fn add(ranges: &mut Vec<[u64; 2]>, range: [u64; 2]) {
     if range[1] <= range[0] {
@@ -213,7 +221,7 @@ fn add(ranges: &mut Vec<[u64; 2]>, range: [u64; 2]) {
 }
 fn group(a: &Args) -> Result<Value> {
     ensure!(
-        a.output.is_none(),
+        a.output.is_none() && !a.include_image,
         "choose a segment for analysis image export"
     );
     let index = crate::series::read_index(&a.input)?;

@@ -10,6 +10,7 @@ use std::{
 
 struct Session {
     series_root: Option<std::path::PathBuf>,
+    target_path: std::path::PathBuf,
     began: Instant,
     max_wall: Duration,
     id: String,
@@ -106,6 +107,7 @@ impl Sessions {
         })?;
         self.active = Some(Session {
             series_root: Some(root.clone()),
+            target_path: root.clone(),
             began: Instant::now(),
             max_wall: a_wall,
             id: id.clone(),
@@ -153,6 +155,10 @@ impl Sessions {
             }
         }
     }
+    pub fn active_target(&mut self) -> Option<std::path::PathBuf> {
+        self.reap();
+        self.active.as_ref().map(|s| s.target_path.clone())
+    }
     pub fn idle(&mut self) -> Result<()> {
         self.reap();
         ensure!(
@@ -179,6 +185,7 @@ impl Sessions {
         })?;
         self.active = Some(Session {
             series_root: None,
+            target_path: a.output.clone(),
             began: Instant::now(),
             max_wall: Duration::from_secs_f64(wall),
             id: id.clone(),

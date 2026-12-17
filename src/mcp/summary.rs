@@ -27,7 +27,11 @@ pub fn text(name: &str, value: &Value) -> String {
                 | "framelet_stop_recording"
                 | "framelet_cancel_recording"
         );
-    let mut text = if saved {
+    let mut text = if name == "framelet_cleanup" {
+        let deleted = value["deleted"].as_array().map_or(0, Vec::len);
+        let reclaimed = value["reclaimed_bytes"].as_u64().unwrap_or(0);
+        format!("Cleanup complete: removed {deleted} path(s), reclaimed {reclaimed} bytes. ")
+    } else if saved {
         "File saved; content has not been visually approved. ".to_owned()
     } else if quality.is_object() {
         "Analysis complete; visual review required. ".to_owned()

@@ -122,6 +122,16 @@ pub fn single(
     output: Option<&Path>,
     options: ProbeOptions,
 ) -> Result<Value> {
+    single_with_preview(input, seconds, output, false, options).map(|(value, _)| value)
+}
+
+pub fn single_with_preview(
+    input: &Path,
+    seconds: f64,
+    output: Option<&Path>,
+    include_image: bool,
+    options: ProbeOptions,
+) -> Result<(Value, Option<(u32, u32, Vec<u8>)>)> {
     ensure!(
         seconds.is_finite() && (0.0..=3600.).contains(&seconds),
         "at must be 0..3600 seconds"
@@ -175,8 +185,15 @@ pub fn single(
         for key in ["output", "bytes", "warnings"] {
             value[key] = result[key].clone();
         }
+        return Ok((value, None));
     }
-    Ok(value)
+    let memory_image = if include_image {
+        value["ephemeral_preview"] = json!(true);
+        Some((frame.w, frame.h, frame.rgb.clone()))
+    } else {
+        None
+    };
+    Ok((value, memory_image))
 }
 pub fn batch(
     input: &Path,
@@ -186,6 +203,18 @@ pub fn batch(
     export: Export,
     find_text: Option<&str>,
 ) -> Result<Value> {
+    batch_with_preview(input, times, options, output, export, find_text, false)
+        .map(|(value, _)| value)
+}
+pub fn batch_with_preview(
+    input: &Path,
+    times: &[f64],
+    options: ProbeOptions,
+    output: Option<&Path>,
+    export: Export,
+    find_text: Option<&str>,
+    include_image: bool,
+) -> Result<(Value, Option<(u32, u32, Vec<u8>)>)> {
     if let Some(query) = find_text {
         ensure!(
             !query.trim().is_empty() && query.len() <= 256 && times.len() <= 16,
@@ -215,7 +244,7 @@ pub fn batch(
         let mut passes = 0u64;
         let mut decoded = 0u64;
         ensure!(
-            output.is_none(),
+            output.is_none() && !include_image,
             "group batch numeric review: export selected segment images separately"
         );
         for (file, requests) in groups {
@@ -245,9 +274,10 @@ pub fn batch(
                 frames[i] = f;
             }
         }
-        return Ok(
+        return Ok((
             json!({"input":input,"frames":frames,"decode_passes":passes,"work":{"decoded_frames":decoded,"index_reads":1,"segment_validations":snapshot.verified_segments()},"coordinate_space":"each segment's decoded image pixels"}),
-        );
+            None,
+        ));
     }
     let reference = options
         .reference
@@ -274,7 +304,7 @@ pub fn batch(
     let rows = times.len().div_ceil(cols);
     let sw = cols * 256;
     let sh = rows * 212;
-    let mut sheet = output.map(|_| vec![28u8; sw * sh * 3]);
+    let mut sheet = (output.is_some() || include_image).then(|| vec![28u8; sw * sh * 3]);
     let work = crate::frames::scan(
         input,
         |_, at, delay, _, _| requested.range(at..at + delay).next().is_some(),
@@ -356,7 +386,12 @@ pub fn batch(
         )?;
         stage.publish()?;
     }
-    Ok(
-        json!({"input":input.canonicalize()?,"frames":result,"decode_passes":1,"work":work,"exported":exported,"contact_sheet":output.map(|p|p.join("contact-sheet.png")),"include_image":false}),
-    )
+    let memory_image = (output.is_none() && include_image)
+        .then(|| sheet.map(|buf| (sw as u32, sh as u32, buf)))
+        .flatten();
+    let mut payload = json!({"input":input.canonicalize()?,"frames":result,"decode_passes":1,"work":work,"exported":exported,"contact_sheet":output.map(|p|p.join("contact-sheet.png")),"include_image":include_image});
+    if memory_image.is_some() {
+        payload["ephemeral_preview"] = json!(true);
+    }
+    Ok((payload, memory_image))
 }

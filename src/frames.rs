@@ -538,21 +538,31 @@ impl Default for ProbeOptions {
         }
     }
 }
+pub fn at_with_preview(
+    input: &Path,
+    seconds: f64,
+    output: Option<&Path>,
+    include_image: bool,
+    options: ProbeOptions,
+) -> Result<(serde_json::Value, Option<(u32, u32, Vec<u8>)>)> {
+    if crate::series::is_group(input) {
+        let (file, local, start) = crate::series::locate(input, seconds)?;
+        let (mut value, preview) =
+            at_with_preview(&file, local, output, include_image, options)?;
+        value["recording_group"] = serde_json::json!(input);
+        value["segment_start_ms"] = serde_json::json!(start);
+        value["global_requested_ms"] = serde_json::json!((seconds * 1000.0).floor() as u64);
+        return Ok((value, preview));
+    }
+    crate::review::probe::single_with_preview(input, seconds, output, include_image, options)
+}
 pub fn at(
     input: &Path,
     seconds: f64,
     output: Option<&Path>,
     options: ProbeOptions,
 ) -> Result<serde_json::Value> {
-    if crate::series::is_group(input) {
-        let (file, local, start) = crate::series::locate(input, seconds)?;
-        let mut value = at(&file, local, output, options)?;
-        value["recording_group"] = serde_json::json!(input);
-        value["segment_start_ms"] = serde_json::json!(start);
-        value["global_requested_ms"] = serde_json::json!((seconds * 1000.0).floor() as u64);
-        return Ok(value);
-    }
-    crate::review::probe::single(input, seconds, output, options)
+    at_with_preview(input, seconds, output, false, options).map(|(value, _)| value)
 }
 
 pub(crate) fn read_png(path: &Path) -> Result<Arc<(u32, u32, Vec<u8>)>> {
@@ -592,9 +602,16 @@ fn read_png_uncached(path: &Path) -> Result<(u32, u32, Vec<u8>)> {
     Ok((w, h, rgb))
 }
 
-pub fn preview_png(path: &Path, max_side: u32) -> Result<(serde_json::Value, Vec<u8>)> {
-    let image = read_png(path)?;
-    let (w, h, ref rgb) = *image;
+pub fn preview_rgb(
+    rgb: &[u8],
+    w: u32,
+    h: u32,
+    max_side: u32,
+) -> Result<(serde_json::Value, Vec<u8>)> {
+    ensure!(
+        w > 0 && h > 0 && max_side > 0 && rgb.len() == w as usize * h as usize * 3,
+        "invalid RGB buffer dimensions for PNG preview"
+    );
     let mut side = max_side;
     loop {
         let scale = (f64::from(side) / f64::from(w.max(h))).min(1.0);
@@ -606,11 +623,36 @@ pub fn preview_png(path: &Path, max_side: u32) -> Result<(serde_json::Value, Vec
         let data = png_bytes(&thumb, tw, th)?;
         if data.len() <= 1024 * 1024 {
             return Ok((
-                serde_json::json!({"input":path.canonicalize()?,"source_width":w,"source_height":h,"preview_width":tw,"preview_height":th}),
+                serde_json::json!({"source_width":w,"source_height":h,"preview_width":tw,"preview_height":th}),
                 data,
             ));
         }
         ensure!(side > 64, "PNG preview exceeds 1 MiB");
         side /= 2;
+    }
+}
+
+pub fn preview_png(path: &Path, max_side: u32) -> Result<(serde_json::Value, Vec<u8>)> {
+    let image = read_png(path)?;
+    let (w, h, ref rgb) = *image;
+    let (mut meta, data) = preview_rgb(rgb, w, h, max_side)?;
+    meta["input"] = serde_json::json!(path.canonicalize()?);
+    Ok((meta, data))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn preview_rgb_encodes_bounded_png_without_disk_io() {
+        let rgb = vec![120u8; 32 * 24 * 3];
+        let (meta, png) = preview_rgb(&rgb, 32, 24, 960).unwrap();
+        assert_eq!(meta["source_width"], 32);
+        assert_eq!(meta["source_height"], 24);
+        assert_eq!(meta["preview_width"], 32);
+        assert_eq!(meta["preview_height"], 24);
+        assert!(png.starts_with(b"\x89PNG\r\n\x1a\n"));
+        assert!(png.len() <= 1024 * 1024);
     }
 }

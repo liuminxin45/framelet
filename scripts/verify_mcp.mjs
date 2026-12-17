@@ -32,7 +32,7 @@ function image(r) {
 try {
   await client.connect(transport);
   const tools = (await client.listTools()).tools;
-  assert.equal(tools.length, 25);
+  assert.equal(tools.length, 26);
   assert(!tools.some(t => t.name === 'framelet_record'));
   checks.push('SDK initialization and tool discovery');
   const resources=(await client.listResources()).resources;

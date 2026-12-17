@@ -1,6 +1,6 @@
 # MCP · Local recording for AI / AI 本地录屏
 
-Current development uses MCP protocol 2025-11-25 only (standard initialization returns this supported version, without older protocol execution branches) and exposes 25 tools, including `framelet_start_series`, `framelet_recording_list` and `framelet_recover`. `framelet_timeline` accepts `event_id` and returns keyboard/mouse events, unique observation/sample/frame links and timing offsets. Each explicit recording runs in a supervised child process and writes GIF + timeline + content-hash manifest. Keyboard observation is active only during recording, never on MCP initialization. See [timeline.md](timeline.md) and [reliable long recording](long-recording.md) for scope and semantics. Single GIF recording is bounded to 300 seconds across CLI/MCP/GUI; series return immediately and rotate at most every 300 active seconds, with a separate task lifetime. Normal EOF saves a series; a killed process requires recovery.
+Current development uses MCP protocol 2025-11-25 only (standard initialization returns this supported version, without older protocol execution branches) and exposes 26 tools, including `framelet_start_series`, `framelet_recording_list`, `framelet_recover` and `framelet_cleanup`. `framelet_timeline` accepts `event_id` and returns keyboard/mouse events, unique observation/sample/frame links and timing offsets. Each explicit recording runs in a supervised child process and writes GIF + timeline + content-hash manifest. Keyboard observation is active only during recording, never on MCP initialization. See [timeline.md](timeline.md) and [reliable long recording](long-recording.md) for scope and semantics. Single GIF recording is bounded to 300 seconds across CLI/MCP/GUI; series return immediately and rotate at most every 300 active seconds, with a separate task lifetime. Normal EOF saves a series; a killed process requires recovery.
 
 The portable EXE **is** the MCP server: your AI client launches `framelet.exe mcp` and exchanges JSON-RPC over stdin/stdout. It runs on the Windows computer whose visible desktop you want to capture. There is no daemon to start, model API key or server runtime to install. Initialization alone never starts capture.
 
@@ -77,9 +77,9 @@ start 返回 `session_id`，后续控制工具都传此 ID。暂停是异步请�
 
 ## Tools / 工具
 
-The current catalog exposes 25 tools. Recording uses background sessions only.
+The current catalog exposes 26 tools. Recording uses background sessions only.
 
-当前目录共 25 个工具；MCP 录像统一采用后台会话，不提供阻塞式录制。
+当前目录共 26 个工具；MCP 录像统一采用后台会话，不提供阻塞式录制。
 
 | Tools | Purpose / 用途 |
 | --- | --- |
@@ -95,6 +95,7 @@ The current catalog exposes 25 tools. Recording uses background sessions only.
 | `framelet_inspect`, `framelet_edit` | Inspect, trim and speed / 检查、时间裁剪与变速 |
 | `framelet_frame_at` | One timestamp image for midpoint/bisection review / 按时间点取一帧，辅助二分定位 |
 | `framelet_extract_frames`, `framelet_read_image` | Contact sheet and individual images / 抽帧预览与单图 |
+| `framelet_prepare_demo`, `framelet_cleanup` | Demo candidate prep and intermediate artifact cleanup / Demo 候选与中间产物清理 |
 
 ## Guardrails / 防护边界
 
@@ -112,11 +113,17 @@ The current catalog exposes 25 tools. Recording uses background sessions only.
 
 ## Timestamp probes / 时间点探针
 
-`framelet_frame_at` takes GIF `input` and `at` in seconds (0..3600 for one GIF; group global timestamps up to 86400). With the default `include_image:true`, a new PNG `output` is required. With `include_image:false`, `output` may be omitted: no image block is sent and no PNG is written. Optional `reference` is a full-size PNG; `compare_region` selects image-relative pixels, and `difference_threshold` is an integer 0..255 (default 24). The result reports changed-pixel fraction and mean absolute RGB error. A pixel changes when any channel's absolute difference exceeds the threshold. References must match source dimensions; the read-root policy applies.
+`framelet_frame_at` takes GIF `input` and `at` in seconds (0..3600 for one GIF; group global timestamps up to 86400). When `include_image:true` (default), omit `output` for a zero-disk in-memory preview image block, or pass a new PNG `output` to export it to disk. With `include_image:false`, `output` may be omitted: no image block is sent and no PNG is written. Optional `reference` is a full-size PNG; `compare_region` selects image-relative pixels, and `difference_threshold` is an integer 0..255 (default 24). The result reports changed-pixel fraction and mean absolute RGB error. A pixel changes when any channel's absolute difference exceeds the threshold. References must match source dimensions; the read-root policy applies.
 
 The returned frame index and half-open playback interval support interval caching. Exactly at GIF duration is out of range. Invalid timestamps, references or regions publish no output. Image responses include original/preview dimensions for coordinate mapping. See the [efficient agent recipe](agent-guide.md) and [real Bilibili example](demo.md).
 
-`framelet_frame_at` 接收 GIF 输入与秒数 `at`（单 GIF 为 0..3600，分组全局时间可至 86400）。默认 `include_image:true` 时必须提供新的 PNG `output`；传 `include_image:false` 后可以省略 `output`，不发送图片、不写 PNG。可选 `reference` 为原尺寸 PNG，`compare_region` 指定图像内的相对像素区域，`difference_threshold` 为 0..255 的整数（默认 24）。返回变化像素占比与 RGB 平均绝对差；任一通道绝对差超过阈值才计作变化像素。参考图尺寸必须匹配输入，且受读取根目录限制。
+`framelet_frame_at` 接收 GIF 输入与秒数 `at`（单 GIF 为 0..3600，分组全局时间可至 86400）。当 `include_image:true`（默认）时，省略 `output` 即可返回纯内存预览图而不写盘，也可传入新的 PNG `output` 落盘导出；传 `include_image:false` 后不发送图片、不写 PNG。可选 `reference` 为原尺寸 PNG，`compare_region` 指定图像内的相对像素区域，`difference_threshold` 为 0..255 的整数（默认 24）。返回变化像素占比与 RGB 平均绝对差；任一通道绝对差超过阈值才计作变化像素。参考图尺寸必须匹配输入，且受读取根目录限制。
+
+## Artifact hygiene / 产物精简与清理
+
+- Prefer zero-disk in-memory previews (`include_image:true` without `output` on `framelet_analyze`, `framelet_probe_frames`, `framelet_frame_at`) during review.
+- Keep final deliverables compact (`framelet_edit` / `framelet_prepare_demo`, optionally with `max_bytes` and `auto_compress:true`), then call `framelet_cleanup` after visual approval to delete intermediate raw recordings, `.timeline.json`/`.capture.json` sidecars, extracted frame directories, and temporary PNGs inside `output_root` (unless raw traces were explicitly requested).
+- 审核阶段优先省略 `output` 并设 `include_image:true` 使用纯内存预览，避免落盘大量一次性 PNG；成品经视觉核对后，及时调用 `framelet_cleanup` 清理原始大录屏、抽帧目录与临时截图，仅保留体积极小的最终有效产物。
 
 帧号与左闭右开的播放区间可用于缓存和跳跃，恰好等于 GIF 总时长的时间点越界。无效时间点、参考图或区域不会发布输出。图片响应还包含原图与预览尺寸，用于坐标映射。见 [Agent 高效剪辑指引](agent-guide.md) 和 [Bilibili 真实示例](demo.md)。
 

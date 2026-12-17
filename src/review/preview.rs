@@ -172,7 +172,7 @@ impl Preview {
         selected.sort_unstable();
         selected.into_iter().map(|i| all[i].clone()).collect()
     }
-    pub fn export(&self, input: &Path, output: &Path, count: usize) -> Result<Value> {
+    fn render_canvas(&self, input: &Path, count: usize) -> Result<(Value, u32, u32, Vec<u8>)> {
         ensure!(
             (1..=16).contains(&count) && self.peak_bytes <= PIXEL_BUDGET,
             "preview count/pixel budget exceeded"
@@ -180,7 +180,6 @@ impl Preview {
         let frames = self.selected(count);
         ensure!(!frames.is_empty(), "no frames overlap the analysis window");
         let input = input.canonicalize()?;
-        let stage = crate::storage::StagedDirectory::new(output)?;
         let cols = frames.len().min(4);
         let rows = frames.len().div_ceil(cols);
         let (width, height) = (cols * 256, rows * 212);
@@ -217,13 +216,17 @@ impl Preview {
             metadata.push(json!({"input":input,"request_index":i,"frame_index":s.index,"requested_ms":s.at,"timestamp_ms":s.at,"duration_ms":s.delay,"width":s.width,"height":s.height,"thumbnail_width":thumb.width,"thumbnail_height":thumb.height,"sheet_tile":i+1,"spatial_change":thumb.score,"reason":reason}));
         }
         let work = json!({"decoded_frames":0,"converted_frames":0,"decode_passes":0,"peak_thumbnail_bytes":self.peak_bytes,"thumbnail_pixel_budget":PIXEL_BUDGET,"selected_frames":frames.len()});
-        let result = json!({"frames":metadata,"work":work,"selection":"opening/closing context + visual change and temporal coverage; not semantic highlights","contact_sheet":output.join("contact-sheet.png")});
-        crate::encode::screenshot(
-            &stage.path.join("contact-sheet.png"),
-            width as u32,
-            height as u32,
-            &canvas,
-        )?;
+        let result = json!({"frames":metadata,"work":work,"selection":"opening/closing context + visual change and temporal coverage; not semantic highlights"});
+        Ok((result, width as u32, height as u32, canvas))
+    }
+    pub fn render_memory(&self, input: &Path, count: usize) -> Result<(Value, u32, u32, Vec<u8>)> {
+        self.render_canvas(input, count)
+    }
+    pub fn export(&self, input: &Path, output: &Path, count: usize) -> Result<Value> {
+        let (mut result, width, height, canvas) = self.render_canvas(input, count)?;
+        result["contact_sheet"] = json!(output.join("contact-sheet.png"));
+        let stage = crate::storage::StagedDirectory::new(output)?;
+        crate::encode::screenshot(&stage.path.join("contact-sheet.png"), width, height, &canvas)?;
         crate::storage::replace_json(&stage.path.join("manifest.json"), &result)?;
         stage.publish()?;
         Ok(result)

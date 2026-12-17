@@ -78,7 +78,7 @@ def main():
         raise AssertionError(value)
     common=dict(region=dict(x=0,y=0,width=64,height=64),masks=[dict(x=0,y=0,width=64,height=64)])
     try:
-        schema=run('schema');assert len(schema['tools'])==25 and schema['schema_version']=='4.0'
+        schema=run('schema');assert len(schema['tools'])==26 and schema['schema_version']=='4.0'
         recording=tool('framelet_start_recording',{**common,'output':'marked.gif','duration':20});sid=recording['session_id']
         wait(sid,lambda s:s.get('ready'))
         def mark(key,kind,**kwargs):return tool('framelet_mark_recording',dict(session_id=sid,request_id=key,kind=kind,**kwargs))
